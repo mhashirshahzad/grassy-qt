@@ -2,6 +2,7 @@
 
 #include <QObject>
 #include <QProcess>
+#include <QSet>
 #include <QTimer>
 #include <QVariantMap>
 #include <QVariantList>
@@ -48,6 +49,7 @@ class ServerRunner : public QObject
     Q_INVOKABLE void forceShutdown();
     Q_INVOKABLE void interrupt();
     Q_INVOKABLE void sendCommand(const QString &command);
+    Q_INVOKABLE void refreshPlayers();
     Q_INVOKABLE QString address() const;
 
   signals:
@@ -76,6 +78,7 @@ class ServerRunner : public QObject
     void appendConsole(const QString &text);
     void appendConsoleHtml(const QString &text);
     void updatePlayersFromFiles();
+    void updatePlayersFromListOutput(const QString &text);
     void setPlayersOffline();
 
     QString m_serverFolder;
@@ -84,10 +87,11 @@ class ServerRunner : public QObject
     QString m_consoleHtml;
     QString m_sessionHeader;
     QVariantMap m_themePalette;
+    QString m_playerOutputBuffer;
+    QSet<QString> m_onlinePlayerNames;
 
     QProcess *m_process = nullptr;
     QTimer m_usageTimer;
-    QTimer m_playersTimer;
     double m_cpuUsage = 0.0;
     qint64 m_memoryUsageKb = 0;
     qint64 m_memoryLimitKb = 4 * 1024 * 1024;

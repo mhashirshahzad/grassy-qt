@@ -85,6 +85,13 @@ resizing the ui is really laggy :/
 - [ ] Update qmldir files to reflect all exports properly
 
 
+# LUA ?
+instead of  run.sh run.bat grassy-meta.ini
+we have grassy-meta.lua which combines all 3 and is a single file
+- Helps in cross platform don't have to maintain multiple files...
+- We can bundle lua.exe and lua bin for linux as well as its smoll :o
+
+
 # WINDOWS (5th class citizen) [kind of done]
 - java support (and windows folders)
 - windows server download and running cuz it aint posix :(

@@ -1,8 +1,10 @@
 #include "serverrunner.hpp"
+#include "playerdata.hpp"
 #include "../core/serverconfig.hpp"
 #include "qobject.h"
 
 #include <QDir>
+#include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -11,6 +13,7 @@
 #include <QHash>
 #include <QSet>
 #include <QRegularExpression>
+#include <QSettings>
 #include <QThread>
 #include <QPointer>
 
@@ -193,6 +196,22 @@ qint64 javaMemoryLimitKb(const QString &command)
     // A unitless -Xmx value is specified in bytes.
     return qMax<qint64>(1, amount / 1024);
 }
+
+qint64 configuredMemoryLimitKb(const QString &serverFolder, const QString &scriptText)
+{
+    static const QRegularExpression explicitMemoryOption(
+        QStringLiteral(R"(-Xmx\d+[kKmMgGtT]?)"));
+    if (explicitMemoryOption.match(scriptText).hasMatch())
+        return javaMemoryLimitKb(scriptText);
+
+    QSettings metadata(QDir(serverFolder).filePath(QStringLiteral("grassy-meta.ini")),
+                       QSettings::IniFormat);
+    const QString configuredMaximum =
+        metadata.value(QStringLiteral("launch/maximum_memory")).toString().trimmed();
+    return configuredMaximum.isEmpty()
+               ? javaMemoryLimitKb(scriptText)
+               : javaMemoryLimitKb(QStringLiteral("-Xmx%1").arg(configuredMaximum));
+}
 } // namespace
 
 ServerRunner::ServerRunner(QObject *parent) : QObject(parent), m_process(new QProcess(this))
@@ -214,8 +233,6 @@ ServerRunner::ServerRunner(QObject *parent) : QObject(parent), m_process(new QPr
     connect(m_process, &QProcess::errorOccurred, this, &ServerRunner::processError);
     m_usageTimer.setInterval(1000);
     connect(&m_usageTimer, &QTimer::timeout, this, &ServerRunner::updateUsage);
-    m_playersTimer.setInterval(1000);
-    connect(&m_playersTimer, &QTimer::timeout, this, &ServerRunner::updatePlayersFromFiles);
 }
 
 ServerRunner::~ServerRunner()
@@ -303,6 +320,8 @@ void ServerRunner::start()
     m_consoleText.clear();
     m_consoleHtml.clear();
     m_players.clear();
+    m_playerOutputBuffer.clear();
+    m_onlinePlayerNames.clear();
     m_previousProcessTicks = 0;
     m_previousSystemTicks = 0;
     m_cpuUsage = 0.0;
@@ -354,11 +373,7 @@ void ServerRunner::start()
         emit consoleTextChanged();
         emit consoleHtmlChanged();
 
-        qint64 memoryLimitKb = 4 * 1024 * 1024;
-        if (!scriptText.isEmpty())
-        {
-            memoryLimitKb = javaMemoryLimitKb(scriptText);
-        }
+        const qint64 memoryLimitKb = configuredMemoryLimitKb(m_serverFolder, scriptText);
 
         if (m_memoryLimitKb != memoryLimitKb)
         {
@@ -398,7 +413,6 @@ void ServerRunner::start()
     }
     emit runningChanged();
     m_usageTimer.start();
-    m_playersTimer.start();
 }
 
 void ServerRunner::stop()
@@ -444,7 +458,6 @@ void ServerRunner::shutdown()
             self->m_process->kill();
 #endif
             self->m_usageTimer.stop();
-            self->m_playersTimer.stop();
             self->m_cpuUsage = 0.0;
             self->m_memoryUsageKb = 0;
             emit self->usageChanged();
@@ -468,7 +481,6 @@ void ServerRunner::forceShutdown()
 #endif
 
     m_usageTimer.stop();
-    m_playersTimer.stop();
     m_cpuUsage = 0.0;
     m_memoryUsageKb = 0;
     emit usageChanged();
@@ -494,14 +506,82 @@ void ServerRunner::sendCommand(const QString &command)
     m_process->write(command.toUtf8() + '\n');
 }
 
+void ServerRunner::refreshPlayers()
+{
+    updatePlayersFromFiles();
+    if (running())
+    {
+        sendCommand(QStringLiteral("save-all flush"));
+        sendCommand(QStringLiteral("list"));
+    }
+}
+
 void ServerRunner::readOutput()
 {
     const QString text = QString::fromUtf8(m_process->readAll());
     if (text.isEmpty())
         return;
 
+    updatePlayersFromListOutput(text);
     appendConsole(text);
     emit outputReceived(text);
+}
+
+void ServerRunner::updatePlayersFromListOutput(const QString &text)
+{
+    static const QRegularExpression listLine(
+        QStringLiteral(R"(There are \d+ of a max of \d+ players online:\s*(.*)$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression saveComplete(
+        QStringLiteral(R"(Saved the game\b)"), QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression refreshEvent(
+        QStringLiteral(R"(\b(?:joined the game|left the game|disconnected|system ?chat)\b)"),
+        QRegularExpression::CaseInsensitiveOption);
+
+    m_playerOutputBuffer += text;
+    const QStringList lines = m_playerOutputBuffer.split(QLatin1Char('\n'));
+    m_playerOutputBuffer = lines.constLast();
+    if (m_playerOutputBuffer.size() > 8192)
+        m_playerOutputBuffer.clear();
+
+    bool refreshRequested = false;
+    for (qsizetype index = 0; index + 1 < lines.size(); ++index)
+    {
+        const QString &line = lines.at(index);
+        if (saveComplete.match(line).hasMatch())
+        {
+            updatePlayersFromFiles();
+            continue;
+        }
+
+        const auto match = listLine.match(line);
+        if (!match.hasMatch())
+        {
+            refreshRequested |= refreshEvent.match(line).hasMatch();
+            continue;
+        }
+
+        QSet<QString> onlineNames;
+        const QString playerList = match.captured(1).trimmed();
+        if (!playerList.isEmpty())
+        {
+            for (const QString &name : playerList.split(QLatin1Char(','), Qt::SkipEmptyParts))
+            {
+                const QString normalizedName = name.trimmed().toCaseFolded();
+                if (!normalizedName.isEmpty())
+                    onlineNames.insert(normalizedName);
+            }
+        }
+
+        if (onlineNames != m_onlinePlayerNames)
+            m_onlinePlayerNames = onlineNames;
+        updatePlayersFromFiles();
+    }
+    if (refreshRequested)
+    {
+        updatePlayersFromFiles();
+        sendCommand(QStringLiteral("list"));
+    }
 }
 
 void ServerRunner::appendConsole(const QString &text)
@@ -566,27 +646,60 @@ void ServerRunner::updatePlayersFromFiles()
         }
     }
 
-    QSet<QString> playerDataUuids;
-    const auto collectPlayerData = [&playerDataUuids](const QString &worldFolder) {
-        const QDir playerData(QDir(worldFolder).filePath(QStringLiteral("playerdata")));
-        const QStringList files =
-            playerData.entryList({QStringLiteral("*.dat")}, QDir::Files | QDir::Readable);
-        for (const QString &file : files)
+    QFile userCacheFile(QDir(m_serverFolder).filePath(QStringLiteral("usercache.json")));
+    if (userCacheFile.open(QIODevice::ReadOnly | QIODevice::Text))
+    {
+        const QJsonDocument document = QJsonDocument::fromJson(userCacheFile.readAll());
+        if (document.isArray())
         {
-            const QString uuid =
-                QFileInfo(file).completeBaseName().remove(QLatin1Char('-')).toLower();
-            if (QRegularExpression(QStringLiteral("^[0-9a-f]{32}$")).match(uuid).hasMatch())
+            for (const QJsonValue &value : document.array())
+            {
+                const QJsonObject player = value.toObject();
+                const QString uuid = player.value(QStringLiteral("uuid")).toString()
+                                         .remove(QLatin1Char('-'))
+                                         .toLower();
+                if (!uuid.isEmpty())
+                    names.insert(uuid, player.value(QStringLiteral("name")).toString());
+            }
+        }
+    }
+
+    QSet<QString> playerDataUuids;
+    QHash<QString, QVariantList> inventories;
+    QHash<QString, QDateTime> playerDataModifiedTimes;
+    const auto collectPlayerData =
+        [&playerDataUuids, &inventories, &playerDataModifiedTimes](const QString &worldFolder) {
+        const QStringList relativeDirectories{QStringLiteral("playerdata"),
+                                               QStringLiteral("players/data")};
+        for (const QString &relativeDirectory : relativeDirectories)
+        {
+            const QDir playerDataDirectory(QDir(worldFolder).filePath(relativeDirectory));
+            const QStringList files = playerDataDirectory.entryList(
+                {QStringLiteral("*.dat")}, QDir::Files | QDir::Readable);
+            for (const QString &file : files)
+            {
+                const QFileInfo fileInfo(playerDataDirectory.filePath(file));
+                const QString uuid =
+                    fileInfo.completeBaseName().remove(QLatin1Char('-')).toLower();
+                if (!QRegularExpression(QStringLiteral("^[0-9a-f]{32}$")).match(uuid).hasMatch())
+                    continue;
+
                 playerDataUuids.insert(uuid);
+                const QDateTime modified = fileInfo.lastModified();
+                if (!playerDataModifiedTimes.contains(uuid) ||
+                    modified > playerDataModifiedTimes.value(uuid))
+                {
+                    playerDataModifiedTimes.insert(uuid, modified);
+                    inventories.insert(uuid, readPlayerInventory(fileInfo.filePath()));
+                }
+            }
         }
     };
 
-    collectPlayerData(m_serverFolder);
-    const QDir server(m_serverFolder);
-    for (const QFileInfo &entry :
-         server.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Readable, QDir::Name))
-    {
-        collectPlayerData(entry.absoluteFilePath());
-    }
+    QString worldName = readServerProperty(m_serverFolder, QStringLiteral("level-name")).trimmed();
+    if (worldName.isEmpty())
+        worldName = QStringLiteral("world");
+    collectPlayerData(QDir(m_serverFolder).filePath(worldName));
 
     QVariantList updated;
     QSet<QString> uuids = playerDataUuids;
@@ -599,7 +712,10 @@ void ServerRunner::updatePlayersFromFiles()
     {
         updated.append(QVariantMap{{QStringLiteral("name"), names.value(uuid, uuid)},
                                    {QStringLiteral("uuid"), uuid},
-                                   {QStringLiteral("online"), playerDataUuids.contains(uuid)}});
+                                   {QStringLiteral("online"),
+                                    m_onlinePlayerNames.contains(
+                                        names.value(uuid, uuid).toCaseFolded())},
+                                   {QStringLiteral("inventory"), inventories.value(uuid)}});
     }
 
     if (updated != m_players)
@@ -611,6 +727,8 @@ void ServerRunner::updatePlayersFromFiles()
 
 void ServerRunner::setPlayersOffline()
 {
+    m_onlinePlayerNames.clear();
+    m_playerOutputBuffer.clear();
     bool changed = false;
     for (QVariant &player : m_players)
     {
@@ -642,7 +760,6 @@ void ServerRunner::processFinished(int exitCode, QProcess::ExitStatus status)
     setPlayersOffline();
     emit runningChanged();
     m_usageTimer.stop();
-    m_playersTimer.stop();
     m_cpuUsage = 0.0;
     m_memoryUsageKb = 0;
     emit usageChanged();

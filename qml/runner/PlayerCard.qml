@@ -8,10 +8,13 @@ Rectangle {
 
     required property string playerName
     required property bool playerOnline
+    property bool selected: false
+
+    signal clicked()
 
     implicitHeight: 52
-    color: playerOnline ? Theme.surface1 : Theme.surface0
-    border.color: playerOnline ? Theme.border : Theme.surface2
+    color: selected ? Theme.surface2 : (playerOnline ? Theme.surface1 : Theme.surface0)
+    border.color: selected ? Theme.accent : (playerOnline ? Theme.border : Theme.surface2)
     border.width: 1
     opacity: playerOnline ? 1 : 0.58
 
@@ -40,5 +43,11 @@ Rectangle {
             color: card.playerOnline ? Theme.successText : Theme.subtext
             font.pixelSize: 12
         }
+    }
+
+    MouseArea {
+        anchors.fill: parent
+        cursorShape: Qt.PointingHandCursor
+        onClicked: card.clicked()
     }
 }

@@ -200,7 +200,9 @@ Window {
                     borderColor: runner ? (runner.running ? Theme.success : Theme.subtext2) : Theme.failure
                 }
 
-                ServerPlayers { }
+                ServerPlayers {
+                    runner: root.runner
+                }
 
                 ServerResources {
                     runner: root.runner
