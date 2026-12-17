@@ -4,7 +4,6 @@
 #include "qhashfunctions.h"
 #include "../core/serverconfig.hpp"
 #include "../core/servermetadata.hpp"
-#include "../core/serverscripts.hpp"
 #include "../core/utils.hpp"
 
 #include <QDir>
@@ -158,7 +157,10 @@ void ServerModel::refresh()
     {
         const QDir serverDir(folder.filePath());
         const ServerMetadata metadata = readServerMetadata(folder.filePath());
+        if (!metadata.error.isEmpty())
+            GRASSY_WARNING() << "Could not read server metadata:" << metadata.error;
         const bool hasMetadata =
+            QFile::exists(serverDir.filePath(QStringLiteral("grassy-meta.lua"))) ||
             QFile::exists(serverDir.filePath(QStringLiteral("grassy-meta.ini")));
         const bool forgeServer = hasMetadata && metadata.type == QStringLiteral("forge");
         const bool fabricServer = hasMetadata && metadata.type == QStringLiteral("fabric");
@@ -166,8 +168,7 @@ void ServerModel::refresh()
 
         if (!officialServer && !hasMetadata)
         {
-            GRASSY_INFO() << "Skipping directory without a recognized server:"
-                          << folder.filePath();
+            GRASSY_INFO() << "Skipping directory without a recognized server:" << folder.filePath();
             continue;
         }
 
@@ -181,9 +182,9 @@ void ServerModel::refresh()
         if (server.type == QStringLiteral("Minecraft"))
             server.metadata = QStringLiteral("Vanilla Minecraft");
         else
-            server.metadata = QStringLiteral("%1 %2 • Loader %3")
-                                  .arg(server.type, metadata.minecraftVersion,
-                                       metadata.loaderVersion);
+            server.metadata =
+                QStringLiteral("%1 %2 • Loader %3")
+                    .arg(server.type, metadata.minecraftVersion, metadata.loaderVersion);
 
         const QString motd = readServerProperty(server.folder, QStringLiteral("motd"));
         server.motd = motd.isEmpty() ? QStringLiteral("A Minecraft Server") : motd;
@@ -278,9 +279,8 @@ bool ServerModel::setServerProperty(const QString &folder, const QString &key, c
     return saveServerProperties(folder, contents);
 }
 
-bool ServerModel::createStartScript(const QString &folder, const QString &minimumMemory,
-                                    const QString &maximumMemory,
-                                    const QString &javaExecutable)
+bool ServerModel::saveLaunchSettings(const QString &folder, const QString &minimumMemory,
+                                     const QString &maximumMemory, const QString &javaExecutable)
 {
     static const QRegularExpression memoryPattern(QStringLiteral(R"(^\d+[kKmMgGtT]?$)"));
     static const QRegularExpression javaPattern(QStringLiteral(R"(^[^"\r\n]+$)"));
@@ -297,17 +297,15 @@ bool ServerModel::createStartScript(const QString &folder, const QString &minimu
         return false;
 
     ServerMetadata metadata = readServerMetadata(folder);
+    if (!metadata.error.isEmpty())
+        return false;
     metadata.javaBinary = javaExecutable.trimmed();
     metadata.minimumMemory = minimumMemory.trimmed();
     metadata.maximumMemory = maximumMemory.trimmed();
-    if (!writeServerMetadata(folder, metadata))
-        return false;
-
-    return writeServerScripts(folder, metadata.javaBinary, minimumMemory.trimmed(),
-                              maximumMemory.trimmed());
+    return writeServerMetadata(folder, metadata);
 }
 
-QVariantMap ServerModel::readStartScript(const QString &folder) const
+QVariantMap ServerModel::readLaunchSettings(const QString &folder) const
 {
     const ServerMetadata metadata = readServerMetadata(folder);
     QVariantMap result;
@@ -319,6 +317,8 @@ QVariantMap ServerModel::readStartScript(const QString &folder) const
     if (!metadata.javaBinary.isEmpty())
         result[QStringLiteral("javaExecutable")] = metadata.javaBinary;
     result[QStringLiteral("exists")] =
+        QFileInfo::exists(QDir(folder).filePath(QStringLiteral("grassy-meta.lua"))) ||
         QFileInfo::exists(QDir(folder).filePath(QStringLiteral("grassy-meta.ini")));
+    result[QStringLiteral("error")] = metadata.error;
     return result;
 }

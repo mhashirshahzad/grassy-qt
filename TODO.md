@@ -85,7 +85,7 @@ resizing the ui is really laggy :/
 - [ ] Update qmldir files to reflect all exports properly
 
 
-# LUA ?
+# LUA ? (not now)
 instead of  run.sh run.bat grassy-meta.ini
 we have grassy-meta.lua which combines all 3 and is a single file
 - Helps in cross platform don't have to maintain multiple files...

@@ -8,6 +8,8 @@
 #include <QVariantList>
 #include <QtGlobal>
 
+struct ServerMetadata;
+
 class ServerRunner : public QObject
 {
     Q_OBJECT
@@ -17,7 +19,8 @@ class ServerRunner : public QObject
         QString serverFolder READ serverFolder WRITE setServerFolder NOTIFY serverFolderChanged)
     Q_PROPERTY(QString consoleText READ consoleText NOTIFY consoleTextChanged)
     Q_PROPERTY(QString consoleHtml READ consoleHtml NOTIFY consoleHtmlChanged)
-    Q_PROPERTY(QVariantMap themePalette READ themePalette WRITE setThemePalette NOTIFY themePaletteChanged)
+    Q_PROPERTY(
+        QVariantMap themePalette READ themePalette WRITE setThemePalette NOTIFY themePaletteChanged)
     Q_PROPERTY(bool running READ running NOTIFY runningChanged)
     Q_PROPERTY(double cpuUsage READ cpuUsage NOTIFY usageChanged)
     Q_PROPERTY(qint64 memoryUsageKb READ memoryUsageKb NOTIFY usageChanged)
@@ -72,8 +75,18 @@ class ServerRunner : public QObject
     void updateUsage();
 
   private:
+    enum class ProcessPurpose
+    {
+        None,
+        Installer,
+        Server
+    };
+
     void setServerFolder(const QString &serverFolder);
     void setThemePalette(const QVariantMap &themePalette);
+    bool startInstaller(const ServerMetadata &metadata);
+    bool ensureServerJar(ServerMetadata &metadata);
+    void launchServerProcess(const ServerMetadata &metadata);
     void updatePort();
     void appendConsole(const QString &text);
     void appendConsoleHtml(const QString &text);
@@ -91,6 +104,7 @@ class ServerRunner : public QObject
     QSet<QString> m_onlinePlayerNames;
 
     QProcess *m_process = nullptr;
+    ProcessPurpose m_processPurpose = ProcessPurpose::None;
     QTimer m_usageTimer;
     double m_cpuUsage = 0.0;
     qint64 m_memoryUsageKb = 0;

@@ -57,19 +57,18 @@ bool ServerFilterModel::setServerProperty(const QString &folder, const QString &
     return model && model->setServerProperty(folder, key, value);
 }
 
-bool ServerFilterModel::createStartScript(const QString &folder, const QString &minimumMemory,
+bool ServerFilterModel::saveLaunchSettings(const QString &folder, const QString &minimumMemory,
                                           const QString &maximumMemory,
                                           const QString &javaExecutable)
 {
     auto *model = qobject_cast<ServerModel *>(sourceModel());
-    return model &&
-           model->createStartScript(folder, minimumMemory, maximumMemory, javaExecutable);
+    return model && model->saveLaunchSettings(folder, minimumMemory, maximumMemory, javaExecutable);
 }
 
-QVariantMap ServerFilterModel::readStartScript(const QString &folder) const
+QVariantMap ServerFilterModel::readLaunchSettings(const QString &folder) const
 {
     auto *model = qobject_cast<ServerModel *>(sourceModel());
-    return model ? model->readStartScript(folder) : QVariantMap{};
+    return model ? model->readLaunchSettings(folder) : QVariantMap{};
 }
 
 bool ServerFilterModel::filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const

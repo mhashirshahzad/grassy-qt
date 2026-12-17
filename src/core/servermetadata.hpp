@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QString>
+#include <QStringList>
 
 struct ServerMetadata
 {
@@ -15,6 +16,9 @@ struct ServerMetadata
     QString javaBinary = QStringLiteral("java");
     QString minimumMemory = QStringLiteral("2G");
     QString maximumMemory = QStringLiteral("4G");
+    QStringList jvmArguments;
+    QStringList serverArguments{QStringLiteral("nogui")};
+    QString error;
 };
 
 ServerMetadata readServerMetadata(const QString &serverFolder);
