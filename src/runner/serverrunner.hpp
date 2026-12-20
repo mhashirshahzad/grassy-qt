@@ -4,6 +4,8 @@
 #include <QProcess>
 #include <QSet>
 #include <QTimer>
+#include <QElapsedTimer>
+#include <QHash>
 #include <QVariantMap>
 #include <QVariantList>
 #include <QtGlobal>
@@ -25,6 +27,11 @@ class ServerRunner : public QObject
     Q_PROPERTY(double cpuUsage READ cpuUsage NOTIFY usageChanged)
     Q_PROPERTY(qint64 memoryUsageKb READ memoryUsageKb NOTIFY usageChanged)
     Q_PROPERTY(qint64 memoryLimitKb READ memoryLimitKb NOTIFY limitsChanged)
+    Q_PROPERTY(qint64 downloadSpeedBytesPerSec READ downloadSpeedBytesPerSec
+                   NOTIFY networkUsageChanged)
+    Q_PROPERTY(qint64 uploadSpeedBytesPerSec READ uploadSpeedBytesPerSec
+                   NOTIFY networkUsageChanged)
+    Q_PROPERTY(bool networkUsageAvailable READ networkUsageAvailable NOTIFY networkUsageChanged)
     Q_PROPERTY(int port READ port NOTIFY portChanged)
     Q_PROPERTY(QVariantList players READ players NOTIFY playersChanged)
     Q_PROPERTY(int cpuCoreCount READ cpuCoreCount CONSTANT)
@@ -42,6 +49,9 @@ class ServerRunner : public QObject
     double cpuUsage() const;
     qint64 memoryUsageKb() const;
     qint64 memoryLimitKb() const;
+    qint64 downloadSpeedBytesPerSec() const;
+    qint64 uploadSpeedBytesPerSec() const;
+    bool networkUsageAvailable() const;
     int port() const;
     QVariantList players() const;
     int cpuCoreCount() const;
@@ -63,6 +73,7 @@ class ServerRunner : public QObject
     void runningChanged();
     void usageChanged();
     void limitsChanged();
+    void networkUsageChanged();
     void portChanged();
     void playersChanged();
     void outputReceived(const QString &text);
@@ -93,6 +104,8 @@ class ServerRunner : public QObject
     void updatePlayersFromFiles();
     void updatePlayersFromListOutput(const QString &text);
     void setPlayersOffline();
+    void updateNetworkUsage(const QHash<QString, QPair<quint64, quint64>> &counters,
+                            bool available);
 
     QString m_serverFolder;
     QString m_serverName;
@@ -109,6 +122,11 @@ class ServerRunner : public QObject
     double m_cpuUsage = 0.0;
     qint64 m_memoryUsageKb = 0;
     qint64 m_memoryLimitKb = 4 * 1024 * 1024;
+    qint64 m_downloadSpeedBytesPerSec = 0;
+    qint64 m_uploadSpeedBytesPerSec = 0;
+    bool m_networkUsageAvailable = false;
+    QHash<QString, QPair<quint64, quint64>> m_previousNetworkCounters;
+    QElapsedTimer m_networkSampleTimer;
     int m_port = 0;
     QVariantList m_players;
     quint64 m_previousProcessTicks = 0;

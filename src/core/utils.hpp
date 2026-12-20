@@ -50,6 +50,7 @@ private:
     QString m_selectedTheme;
     QVariantMap m_themePalette;
     void loadThemes();
+    void requestPublicIp(const QStringList &urls, qsizetype index);
 };
 
 bool isJavaInstalled();

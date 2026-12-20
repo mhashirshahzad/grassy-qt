@@ -30,10 +30,21 @@ Window {
             return ;
         }
         runner.serverFolder = folder;
+        if (root.utilsObject && root.utilsObject.publicIp === "Unavailable")
+            root.utilsObject.refreshPublicIp();
         show();
         raise();
         requestActivate();
         runner.start();
+    }
+
+    function formatNetworkRate(bytesPerSecond) {
+        var rate = Math.max(0, Number(bytesPerSecond) || 0);
+        if (rate < 1024)
+            return Math.round(rate) + " B/s";
+        if (rate < 1024 * 1024)
+            return (rate / 1024).toFixed(1) + " KiB/s";
+        return (rate / (1024 * 1024)).toFixed(1) + " MiB/s";
     }
 
     modality: Qt.NonModal
@@ -123,7 +134,7 @@ Window {
                 ColumnLayout {
                     id: addressCard
 
-                    property string address: runner && runner.port > 0 ? (root.utilsObject ? root.utilsObject.publicIp : "Unavailable") + ":" + runner.port : "--"
+                    property string address: root.runner && root.runner.port > 0 ? (root.utilsObject ? root.utilsObject.publicIp : "Unavailable") + ":" + root.runner.port : "--"
 
                     spacing: 4
                     anchors.fill: parent
@@ -139,7 +150,7 @@ Window {
 
                         Label {
                             Layout.fillWidth: true
-                            text: addressMouse.containsMouse ? addressCard.address : "Hover to reveal"
+                            text: addressCard.address
                             color: Theme.subtext2
                             elide: Text.ElideRight
                         }
@@ -148,6 +159,23 @@ Window {
                             Layout.fillWidth: true
                         }
 
+                    }
+
+                    RowLayout {
+                        visible: root.runner && root.runner.running
+                        spacing: 12
+
+                        Label {
+                            text: "↓ " + (root.runner && root.runner.networkUsageAvailable ? root.formatNetworkRate(root.runner.downloadSpeedBytesPerSec) : "--")
+                            color: Theme.subtext2
+                            font.pixelSize: 11
+                        }
+
+                        Label {
+                            text: "↑ " + (root.runner && root.runner.networkUsageAvailable ? root.formatNetworkRate(root.runner.uploadSpeedBytesPerSec) : "--")
+                            color: Theme.subtext2
+                            font.pixelSize: 11
+                        }
                     }
 
                 }

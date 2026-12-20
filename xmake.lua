@@ -15,7 +15,7 @@ if is_plat("linux") then
     set_config("qt", "/usr/lib/qt6")
 elseif is_plat("mingw") then
     set_toolchains("mingw")
-    add_syslinks("psapi")
+    add_syslinks("psapi", "iphlpapi")
 end
 
 rule("grassy.mingw_run")
