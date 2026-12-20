@@ -1,20 +1,33 @@
 #include "serverrunner.hpp"
+#include "playerdata.hpp"
 #include "../core/serverconfig.hpp"
+#include "../core/servermetadata.hpp"
 #include "qobject.h"
 
 #include <QDir>
+#include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QHash>
 #include <QSet>
 #include <QRegularExpression>
 #include <QThread>
+#include <QPointer>
+#include <QStandardPaths>
+#include <QCoreApplication>
+
+#include <algorithm>
+
+#ifdef Q_OS_UNIX
+#include <signal.h>
+#include <unistd.h>
+#endif
 
 #ifdef Q_OS_LINUX
-#include <signal.h>
-#include <QFile>
 #include <sys/prctl.h>
-#include <unistd.h>
 #elif defined(Q_OS_WIN)
 #include <windows.h>
 #include <psapi.h>
@@ -167,7 +180,10 @@ QString ansiToHtml(const QString &text, const QVariantMap &palette)
 qint64 javaMemoryLimitKb(const QString &command)
 {
     static const QRegularExpression memoryOption(QStringLiteral(R"(-Xmx(\d+)([kKmMgGtT]?))"));
-    const auto match = memoryOption.match(command);
+    auto matches = memoryOption.globalMatch(command);
+    QRegularExpressionMatch match;
+    while (matches.hasNext())
+        match = matches.next();
     if (!match.hasMatch())
         return 4 * 1024 * 1024;
 
@@ -189,17 +205,31 @@ qint64 javaMemoryLimitKb(const QString &command)
     // A unitless -Xmx value is specified in bytes.
     return qMax<qint64>(1, amount / 1024);
 }
+
+#ifdef Q_OS_WIN
+bool terminateProcessTree(qint64 processId)
+{
+    const QString taskkill = QStandardPaths::findExecutable(QStringLiteral("taskkill"));
+    return processId > 0 && !taskkill.isEmpty() &&
+           QProcess::startDetached(taskkill,
+                                   {QStringLiteral("/PID"), QString::number(processId),
+                                    QStringLiteral("/T"), QStringLiteral("/F")});
+}
+#endif
+
 } // namespace
 
 ServerRunner::ServerRunner(QObject *parent) : QObject(parent), m_process(new QProcess(this))
 {
     m_process->setProcessChannelMode(QProcess::MergedChannels);
-#ifdef Q_OS_LINUX
+#ifdef Q_OS_UNIX
     m_process->setChildProcessModifier(
         []
         {
             setpgid(0, 0);
+#ifdef Q_OS_LINUX
             prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
         });
 #endif
     connect(m_process, &QProcess::readyRead, this, &ServerRunner::readOutput);
@@ -212,7 +242,17 @@ ServerRunner::ServerRunner(QObject *parent) : QObject(parent), m_process(new QPr
     connect(&m_usageTimer, &QTimer::timeout, this, &ServerRunner::updateUsage);
 }
 
-ServerRunner::~ServerRunner() { shutdown(); }
+ServerRunner::~ServerRunner()
+{
+    if (running())
+    {
+        sendCommand("stop");
+        if (!m_process->waitForFinished(500))
+        {
+            forceShutdown();
+        }
+    }
+}
 
 QString ServerRunner::serverName() const { return m_serverName; }
 
@@ -245,6 +285,8 @@ qint64 ServerRunner::memoryLimitKb() const { return m_memoryLimitKb; }
 
 int ServerRunner::port() const { return m_port; }
 
+QVariantList ServerRunner::players() const { return m_players; }
+
 int ServerRunner::cpuCoreCount() const { return qMax(1, QThread::idealThreadCount()); }
 
 void ServerRunner::setServerFolder(const QString &serverFolder)
@@ -276,6 +318,153 @@ QString ServerRunner::address() const
     return QStringLiteral("127.0.0.1:%1").arg(m_port);
 }
 
+bool ServerRunner::startInstaller(const ServerMetadata &metadata)
+{
+    const QString type = metadata.type.toLower();
+    QStringList arguments{QStringLiteral("-jar")};
+    QString installerFile;
+    if (type == QStringLiteral("forge"))
+    {
+        installerFile = QStringLiteral("forge-installer.jar");
+        arguments << installerFile << QStringLiteral("--installServer");
+    }
+    else if (type == QStringLiteral("fabric"))
+    {
+        installerFile = QStringLiteral("fabric-installer.jar");
+        arguments << installerFile << QStringLiteral("server") << QStringLiteral("-mcversion")
+                  << metadata.minecraftVersion << QStringLiteral("-loader")
+                  << metadata.loaderVersion << QStringLiteral("-downloadMinecraft");
+    }
+    else
+    {
+        appendConsole(
+            QStringLiteral("Error: unsupported installer type '%1'\n").arg(metadata.type));
+        return false;
+    }
+
+    if (!QFileInfo::exists(QDir(m_serverFolder).filePath(installerFile)))
+    {
+        appendConsole(QStringLiteral("Error: %1 not found\n").arg(installerFile));
+        return false;
+    }
+
+    m_processPurpose = ProcessPurpose::Installer;
+    appendConsole(QStringLiteral("Installing %1 server...\n").arg(metadata.type));
+    appendConsole(QStringLiteral("Running %1 %2\n")
+                      .arg(metadata.javaBinary, arguments.join(QLatin1Char(' '))));
+    m_process->start(metadata.javaBinary, arguments);
+    emit runningChanged();
+    return true;
+}
+
+bool ServerRunner::ensureServerJar(ServerMetadata &metadata)
+{
+    QDir serverDirectory(m_serverFolder);
+    const QString destination = serverDirectory.filePath(metadata.jar);
+    if (QFileInfo::exists(destination))
+        return true;
+
+    QStringList candidates = serverDirectory.entryList({QStringLiteral("minecraft_server*.jar"),
+                                                        QStringLiteral("fabric-server-launch.jar"),
+                                                        QStringLiteral("*.jar")},
+                                                       QDir::Files, QDir::Name);
+    candidates.removeAll(QStringLiteral("forge-installer.jar"));
+    candidates.removeAll(QStringLiteral("fabric-installer.jar"));
+    if (candidates.isEmpty())
+        return false;
+
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [](const QString &left, const QString &right)
+                     {
+                         const auto rank = [](const QString &name)
+                         {
+                             if (name.startsWith(QStringLiteral("minecraft_server")))
+                                 return 0;
+                             if (name == QStringLiteral("fabric-server-launch.jar"))
+                                 return 1;
+                             return 2;
+                         };
+                         return rank(left) < rank(right);
+                     });
+
+    if (!serverDirectory.rename(candidates.constFirst(), metadata.jar))
+        return false;
+    return writeServerMetadata(m_serverFolder, metadata);
+}
+
+void ServerRunner::launchServerProcess(const ServerMetadata &metadata)
+{
+    const QString argsFile = QDir(m_serverFolder).filePath(metadata.argsFile);
+    const bool useArgsFile = !metadata.argsFile.isEmpty() && QFileInfo::exists(argsFile);
+
+    ServerMetadata configured = metadata;
+    if (!metadata.argsFile.isEmpty() && !useArgsFile)
+    {
+        appendConsole(QStringLiteral("Error: JVM arguments file not found: %1\n").arg(argsFile));
+        m_processPurpose = ProcessPurpose::None;
+        emit runningChanged();
+        return;
+    }
+    if (metadata.argsFile.isEmpty() && !ensureServerJar(configured))
+    {
+        appendConsole(
+            QStringLiteral("Error: could not find a server JAR in %1\n").arg(m_serverFolder));
+        m_processPurpose = ProcessPurpose::None;
+        emit runningChanged();
+        return;
+    }
+
+    QStringList arguments = configured.jvmArguments;
+    if (useArgsFile)
+    {
+        arguments.append(QStringLiteral("@%1").arg(metadata.argsFile));
+    }
+    else
+    {
+        arguments.prepend(QStringLiteral("-Xmx%1").arg(metadata.maximumMemory));
+        arguments.prepend(QStringLiteral("-Xms%1").arg(metadata.minimumMemory));
+        arguments << QStringLiteral("-jar") << QDir(m_serverFolder).filePath(configured.jar);
+    }
+    arguments.append(metadata.serverArguments);
+
+    const QString scriptPath =
+        QFileInfo(QDir(m_serverFolder).filePath(QStringLiteral("grassy-meta.lua")))
+            .absoluteFilePath();
+    if (!QFileInfo::exists(scriptPath))
+    {
+        appendConsole("Error: grassy-meta.lua not found\n");
+        m_processPurpose = ProcessPurpose::None;
+        emit runningChanged();
+        return;
+    }
+
+    m_sessionHeader = QStringLiteral("Starting server with grassy-meta.lua\n\n");
+    m_consoleText = m_sessionHeader;
+    m_consoleHtml = ansiToHtml(m_sessionHeader, m_themePalette);
+    emit consoleTextChanged();
+    emit consoleHtmlChanged();
+
+    static const QRegularExpression explicitMemoryOption(QStringLiteral(R"(-Xmx\d+[kKmMgGtT]?)"));
+    const QString commandArguments = arguments.join(QLatin1Char(' '));
+    const qint64 memoryLimitKb =
+        explicitMemoryOption.match(commandArguments).hasMatch()
+            ? javaMemoryLimitKb(commandArguments)
+            : javaMemoryLimitKb(QStringLiteral("-Xmx%1").arg(metadata.maximumMemory));
+    if (m_memoryLimitKb != memoryLimitKb)
+    {
+        m_memoryLimitKb = memoryLimitKb;
+        emit limitsChanged();
+    }
+
+    m_processPurpose = ProcessPurpose::Server;
+    const QString grassyExecutable = QCoreApplication::applicationFilePath();
+    appendConsole(QStringLiteral("Running embedded Lua launcher: %1 --run-lua %2\n")
+                      .arg(grassyExecutable, scriptPath));
+    m_process->start(grassyExecutable, {QStringLiteral("--run-lua"), scriptPath});
+    m_usageTimer.start();
+    emit runningChanged();
+}
+
 void ServerRunner::start()
 {
     if (running())
@@ -284,13 +473,18 @@ void ServerRunner::start()
     m_sessionHeader.clear();
     m_consoleText.clear();
     m_consoleHtml.clear();
+    m_players.clear();
+    m_playerOutputBuffer.clear();
+    m_onlinePlayerNames.clear();
     m_previousProcessTicks = 0;
     m_previousSystemTicks = 0;
     m_cpuUsage = 0.0;
     m_memoryUsageKb = 0;
     emit consoleTextChanged();
     emit consoleHtmlChanged();
+    emit playersChanged();
     emit usageChanged();
+    updatePlayersFromFiles();
 
     // the port may have been edited in server.properties while the window was open
     updatePort();
@@ -309,74 +503,32 @@ void ServerRunner::start()
     }
 
     m_process->setWorkingDirectory(m_serverFolder);
-
-    const QString unixScript = QDir(m_serverFolder).filePath(QStringLiteral("run.sh"));
-    const QString windowsScript = QDir(m_serverFolder).filePath(QStringLiteral("run.bat"));
-#ifdef Q_OS_WIN
-    const QString runScript = QFileInfo::exists(windowsScript) ? windowsScript : unixScript;
-#else
-    const QString runScript = QFileInfo::exists(unixScript) ? unixScript : windowsScript;
-#endif
-    if (QFileInfo::exists(runScript))
+    m_processPurpose = ProcessPurpose::None;
+    ServerMetadata metadata = readServerMetadata(m_serverFolder);
+    if (!metadata.error.isEmpty())
     {
-        QFile script(runScript);
-        QString scriptText;
-        if (script.open(QIODevice::ReadOnly | QIODevice::Text))
-            scriptText = QString::fromUtf8(script.readAll());
-
-        m_sessionHeader = QStringLiteral(
-                              "Running %1\n\n--- %1 source (values resolve from grassy-meta.ini) ---\n%2"
-                              "\n--- end %1 source ---\n")
-                              .arg(QFileInfo(runScript).fileName(), scriptText);
-        m_consoleText = m_sessionHeader;
-        m_consoleHtml = ansiToHtml(m_sessionHeader, m_themePalette);
-        emit consoleTextChanged();
-        emit consoleHtmlChanged();
-
-        qint64 memoryLimitKb = 4 * 1024 * 1024;
-        if (!scriptText.isEmpty())
-        {
-            memoryLimitKb = javaMemoryLimitKb(scriptText);
-        }
-
-        if (m_memoryLimitKb != memoryLimitKb)
-        {
-            m_memoryLimitKb = memoryLimitKb;
-            emit limitsChanged();
-        }
-#ifdef Q_OS_WIN
-        m_process->start(QStringLiteral("cmd.exe"),
-                         {QStringLiteral("/C"), QStringLiteral("call"), runScript});
-#else
-        m_process->start(QStringLiteral("/bin/sh"), {runScript});
-#endif
+        appendConsole(QStringLiteral("Error: %1\n").arg(metadata.error));
+        return;
     }
+
+    if (!writeServerMetadata(m_serverFolder, metadata))
+    {
+        appendConsole("Error: unable to write grassy-meta.lua\n");
+        return;
+    }
+
+    const qint64 memoryLimitKb =
+        javaMemoryLimitKb(QStringLiteral("-Xmx%1").arg(metadata.maximumMemory));
+    if (m_memoryLimitKb != memoryLimitKb)
+    {
+        m_memoryLimitKb = memoryLimitKb;
+        emit limitsChanged();
+    }
+
+    if (metadata.installed)
+        launchServerProcess(metadata);
     else
-    {
-        const QString jar = QDir(m_serverFolder).filePath(QStringLiteral("server.jar"));
-        if (!QFileInfo::exists(jar))
-        {
-            appendConsole("Error: server.jar not found\n");
-            return;
-        }
-        const QStringList args{"-Xms2G", "-Xmx4G", "-jar", jar, "nogui"};
-        const QString command = QStringLiteral("java %1").arg(args.join(QLatin1Char(' ')));
-        m_sessionHeader = QStringLiteral("Running %1\n").arg(command);
-        m_consoleText = m_sessionHeader;
-        m_consoleHtml = ansiToHtml(m_sessionHeader, m_themePalette);
-        emit consoleTextChanged();
-        emit consoleHtmlChanged();
-
-        const qint64 memoryLimitKb = javaMemoryLimitKb(args.join(' '));
-        if (m_memoryLimitKb != memoryLimitKb)
-        {
-            m_memoryLimitKb = memoryLimitKb;
-            emit limitsChanged();
-        }
-        m_process->start("java", args);
-    }
-    emit runningChanged();
-    m_usageTimer.start();
+        startInstaller(metadata);
 }
 
 void ServerRunner::stop()
@@ -384,6 +536,13 @@ void ServerRunner::stop()
     if (!running())
     {
         appendConsole("No server running\n");
+        return;
+    }
+
+    if (m_processPurpose == ProcessPurpose::Installer)
+    {
+        appendConsole("Stopping server installer...\n");
+        m_process->terminate();
         return;
     }
 
@@ -395,31 +554,75 @@ void ServerRunner::shutdown()
     if (!running())
         return;
 
+    if (m_processPurpose == ProcessPurpose::Installer)
+    {
+        m_process->terminate();
+        return;
+    }
+
     sendCommand("stop");
-    if (m_process->waitForFinished(3000))
+
+    const qint64 processId = m_process->processId();
+    QPointer<ServerRunner> self(this);
+    QTimer::singleShot(3500, this,
+                       [self, processId]()
+                       {
+        if (!self || !self->running())
+            return;
+#ifdef Q_OS_UNIX
+        if (processId > 0)
+            ::kill(-static_cast<pid_t>(processId), SIGTERM);
+        else
+            self->m_process->terminate();
+#elif defined(Q_OS_WIN)
+        if (!terminateProcessTree(processId))
+            self->m_process->terminate();
+#else
+        self->m_process->terminate();
+#endif
+                           QTimer::singleShot(2000, self,
+                                              [self, processId]()
+                                              {
+            if (!self || !self->running())
+                return;
+#ifdef Q_OS_UNIX
+            if (processId > 0)
+                                                      ::kill(-static_cast<pid_t>(processId),
+                                                             SIGKILL);
+            else
+                self->m_process->kill();
+#elif defined(Q_OS_WIN)
+            if (!terminateProcessTree(processId))
+                self->m_process->kill();
+#else
+            self->m_process->kill();
+#endif
+            self->m_usageTimer.stop();
+            self->m_cpuUsage = 0.0;
+            self->m_memoryUsageKb = 0;
+            emit self->usageChanged();
+        });
+    });
+}
+
+void ServerRunner::forceShutdown()
+{
+    if (!running())
         return;
 
-#ifdef Q_OS_LINUX
+#ifdef Q_OS_UNIX
     const qint64 processId = m_process->processId();
     if (processId > 0)
-        ::kill(-static_cast<pid_t>(processId), SIGTERM);
+        ::kill(-static_cast<pid_t>(processId), SIGKILL);
     else
-        m_process->terminate();
+        m_process->kill();
+#elif defined(Q_OS_WIN)
+    if (!terminateProcessTree(m_process->processId()))
+        m_process->kill();
 #else
-    m_process->terminate();
+    m_process->kill();
 #endif
 
-    if (!m_process->waitForFinished(1000))
-    {
-#ifdef Q_OS_LINUX
-        if (processId > 0)
-            ::kill(-static_cast<pid_t>(processId), SIGKILL);
-        else
-            m_process->kill();
-#else
-        m_process->kill();
-#endif
-    }
     m_usageTimer.stop();
     m_cpuUsage = 0.0;
     m_memoryUsageKb = 0;
@@ -432,7 +635,10 @@ void ServerRunner::interrupt()
         return;
 
 #ifdef Q_OS_UNIX
-    ::kill(static_cast<pid_t>(m_process->processId()), SIGINT);
+    ::kill(-static_cast<pid_t>(m_process->processId()), SIGINT);
+#elif defined(Q_OS_WIN)
+    if (!terminateProcessTree(m_process->processId()))
+        m_process->terminate();
 #else
     m_process->terminate();
 #endif
@@ -446,14 +652,82 @@ void ServerRunner::sendCommand(const QString &command)
     m_process->write(command.toUtf8() + '\n');
 }
 
+void ServerRunner::refreshPlayers()
+{
+    updatePlayersFromFiles();
+    if (running())
+    {
+        sendCommand(QStringLiteral("save-all flush"));
+        sendCommand(QStringLiteral("list"));
+    }
+}
+
 void ServerRunner::readOutput()
 {
     const QString text = QString::fromUtf8(m_process->readAll());
     if (text.isEmpty())
         return;
 
+    updatePlayersFromListOutput(text);
     appendConsole(text);
     emit outputReceived(text);
+}
+
+void ServerRunner::updatePlayersFromListOutput(const QString &text)
+{
+    static const QRegularExpression listLine(
+        QStringLiteral(R"(There are \d+ of a max of \d+ players online:\s*(.*)$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression saveComplete(QStringLiteral(R"(Saved the game\b)"),
+                                                 QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression refreshEvent(
+        QStringLiteral(R"(\b(?:joined the game|left the game|disconnected|system ?chat)\b)"),
+        QRegularExpression::CaseInsensitiveOption);
+
+    m_playerOutputBuffer += text;
+    const QStringList lines = m_playerOutputBuffer.split(QLatin1Char('\n'));
+    m_playerOutputBuffer = lines.constLast();
+    if (m_playerOutputBuffer.size() > 8192)
+        m_playerOutputBuffer.clear();
+
+    bool refreshRequested = false;
+    for (qsizetype index = 0; index + 1 < lines.size(); ++index)
+    {
+        const QString &line = lines.at(index);
+        if (saveComplete.match(line).hasMatch())
+        {
+            updatePlayersFromFiles();
+            continue;
+        }
+
+        const auto match = listLine.match(line);
+        if (!match.hasMatch())
+        {
+            refreshRequested |= refreshEvent.match(line).hasMatch();
+            continue;
+        }
+
+        QSet<QString> onlineNames;
+        const QString playerList = match.captured(1).trimmed();
+        if (!playerList.isEmpty())
+        {
+            for (const QString &name : playerList.split(QLatin1Char(','), Qt::SkipEmptyParts))
+            {
+                const QString normalizedName = name.trimmed().toCaseFolded();
+                if (!normalizedName.isEmpty())
+                    onlineNames.insert(normalizedName);
+            }
+        }
+
+        if (onlineNames != m_onlinePlayerNames)
+            m_onlinePlayerNames = onlineNames;
+        updatePlayersFromFiles();
+    }
+    if (refreshRequested)
+    {
+        updatePlayersFromFiles();
+        sendCommand(QStringLiteral("list"));
+    }
 }
 
 void ServerRunner::appendConsole(const QString &text)
@@ -477,9 +751,147 @@ void ServerRunner::appendConsole(const QString &text)
 
     remaining = text.mid(matchOffset);
     m_consoleText += remaining;
-    emit consoleTextChanged();
     m_consoleHtml += ansiToHtml(remaining, m_themePalette);
+
+    constexpr qsizetype maxConsoleChars = 400'000;
+    if (m_consoleText.size() > maxConsoleChars)
+    {
+        const qsizetype cutIndex =
+            m_consoleText.indexOf(QLatin1Char('\n'), m_consoleText.size() - maxConsoleChars / 2);
+        if (cutIndex > 0)
+        {
+            m_consoleText = m_sessionHeader + m_consoleText.mid(cutIndex + 1);
+            m_consoleHtml = ansiToHtml(m_consoleText, m_themePalette);
+        }
+    }
+
+    emit consoleTextChanged();
     emit consoleHtmlChanged();
+}
+
+void ServerRunner::updatePlayersFromFiles()
+{
+    if (m_serverFolder.isEmpty())
+        return;
+
+    QHash<QString, QString> names;
+    QFile opsFile(QDir(m_serverFolder).filePath(QStringLiteral("ops.json")));
+    if (opsFile.open(QIODevice::ReadOnly | QIODevice::Text))
+    {
+        const QJsonDocument document = QJsonDocument::fromJson(opsFile.readAll());
+        if (document.isArray())
+        {
+            for (const QJsonValue &value : document.array())
+            {
+                const QJsonObject player = value.toObject();
+                const QString uuid = player.value(QStringLiteral("uuid"))
+                                         .toString()
+                                         .remove(QLatin1Char('-'))
+                                         .toLower();
+                if (!uuid.isEmpty())
+                    names.insert(uuid, player.value(QStringLiteral("name")).toString());
+            }
+        }
+    }
+
+    QFile userCacheFile(QDir(m_serverFolder).filePath(QStringLiteral("usercache.json")));
+    if (userCacheFile.open(QIODevice::ReadOnly | QIODevice::Text))
+    {
+        const QJsonDocument document = QJsonDocument::fromJson(userCacheFile.readAll());
+        if (document.isArray())
+        {
+            for (const QJsonValue &value : document.array())
+            {
+                const QJsonObject player = value.toObject();
+                const QString uuid = player.value(QStringLiteral("uuid"))
+                                         .toString()
+                                         .remove(QLatin1Char('-'))
+                                         .toLower();
+                if (!uuid.isEmpty())
+                    names.insert(uuid, player.value(QStringLiteral("name")).toString());
+            }
+        }
+    }
+
+    QSet<QString> playerDataUuids;
+    QHash<QString, QVariantList> inventories;
+    QHash<QString, QDateTime> playerDataModifiedTimes;
+    const auto collectPlayerData =
+        [&playerDataUuids, &inventories, &playerDataModifiedTimes](const QString &worldFolder)
+    {
+        const QStringList relativeDirectories{QStringLiteral("playerdata"),
+                                               QStringLiteral("players/data")};
+        for (const QString &relativeDirectory : relativeDirectories)
+        {
+            const QDir playerDataDirectory(QDir(worldFolder).filePath(relativeDirectory));
+            const QStringList files = playerDataDirectory.entryList({QStringLiteral("*.dat")},
+                                                                    QDir::Files | QDir::Readable);
+            for (const QString &file : files)
+            {
+                const QFileInfo fileInfo(playerDataDirectory.filePath(file));
+                const QString uuid = fileInfo.completeBaseName().remove(QLatin1Char('-')).toLower();
+                if (!QRegularExpression(QStringLiteral("^[0-9a-f]{32}$")).match(uuid).hasMatch())
+                    continue;
+
+                playerDataUuids.insert(uuid);
+                const QDateTime modified = fileInfo.lastModified();
+                if (!playerDataModifiedTimes.contains(uuid) ||
+                    modified > playerDataModifiedTimes.value(uuid))
+                {
+                    playerDataModifiedTimes.insert(uuid, modified);
+                    inventories.insert(uuid, readPlayerInventory(fileInfo.filePath()));
+                }
+            }
+        }
+    };
+
+    QString worldName = readServerProperty(m_serverFolder, QStringLiteral("level-name")).trimmed();
+    if (worldName.isEmpty())
+        worldName = QStringLiteral("world");
+    collectPlayerData(QDir(m_serverFolder).filePath(worldName));
+
+    QVariantList updated;
+    QSet<QString> uuids = playerDataUuids;
+    for (auto it = names.cbegin(); it != names.cend(); ++it)
+        uuids.insert(it.key());
+
+    QStringList orderedUuids = uuids.values();
+    orderedUuids.sort();
+    for (const QString &uuid : orderedUuids)
+    {
+        updated.append(
+            QVariantMap{{QStringLiteral("name"), names.value(uuid, uuid)},
+                                   {QStringLiteral("uuid"), uuid},
+                                   {QStringLiteral("online"),
+                         m_onlinePlayerNames.contains(names.value(uuid, uuid).toCaseFolded())},
+                                   {QStringLiteral("inventory"), inventories.value(uuid)}});
+    }
+
+    if (updated != m_players)
+    {
+        m_players = updated;
+        emit playersChanged();
+    }
+}
+
+void ServerRunner::setPlayersOffline()
+{
+    m_onlinePlayerNames.clear();
+    m_playerOutputBuffer.clear();
+    bool changed = false;
+    for (QVariant &player : m_players)
+    {
+        QVariantMap entry = player.toMap();
+        if (entry.value(QStringLiteral("online")).toBool())
+        {
+            entry.insert(QStringLiteral("online"), false);
+            player = entry;
+            changed = true;
+        }
+    }
+
+    if (changed)
+        emit playersChanged();
 }
 
 // DEPRECATED: use appendConsole instead
@@ -491,9 +903,58 @@ void ServerRunner::appendConsole(const QString &text)
 
 void ServerRunner::processFinished(int exitCode, QProcess::ExitStatus status)
 {
+    if (m_processPurpose == ProcessPurpose::Installer)
+    {
+        m_processPurpose = ProcessPurpose::None;
+        if (status != QProcess::NormalExit || exitCode != 0)
+        {
+            appendConsole(
+                QStringLiteral("\nServer installer failed (exit code %1)\n").arg(exitCode));
+            setPlayersOffline();
+            emit runningChanged();
+            m_usageTimer.stop();
+            m_cpuUsage = 0.0;
+            m_memoryUsageKb = 0;
+            emit usageChanged();
+            return;
+        }
+
+        ServerMetadata metadata = readServerMetadata(m_serverFolder);
+        if (!metadata.error.isEmpty())
+        {
+            appendConsole(QStringLiteral("Error: %1\n").arg(metadata.error));
+            return;
+        }
+
+        metadata.installed = true;
+        metadata.installedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+        if (metadata.type.compare(QStringLiteral("forge"), Qt::CaseInsensitive) == 0)
+        {
+#ifdef Q_OS_WIN
+            const QString argumentsFile = QStringLiteral("win_args.txt");
+#else
+            const QString argumentsFile = QStringLiteral("unix_args.txt");
+#endif
+            metadata.argsFile =
+                QStringLiteral("libraries/net/minecraftforge/forge/%1-%2/%3")
+                    .arg(metadata.minecraftVersion, metadata.loaderVersion, argumentsFile);
+        }
+        if (!writeServerMetadata(m_serverFolder, metadata))
+        {
+            appendConsole("Error: could not update grassy-meta.lua after installation\n");
+            emit runningChanged();
+            return;
+        }
+
+        launchServerProcess(metadata);
+        return;
+    }
+
+    m_processPurpose = ProcessPurpose::None;
     const QString reason =
         status == QProcess::CrashExit ? QStringLiteral("crashed") : QStringLiteral("stopped");
     appendConsole(QString("\nServer %1 (exit code %2)\n").arg(reason).arg(exitCode));
+    setPlayersOffline();
     emit runningChanged();
     m_usageTimer.stop();
     m_cpuUsage = 0.0;
@@ -503,8 +964,13 @@ void ServerRunner::processFinished(int exitCode, QProcess::ExitStatus status)
 
 void ServerRunner::processError(QProcess::ProcessError error)
 {
-    Q_UNUSED(error);
     appendConsole("\nProcess error: " + m_process->errorString() + "\n");
+    if (error == QProcess::FailedToStart)
+    {
+        m_processPurpose = ProcessPurpose::None;
+        setPlayersOffline();
+        m_usageTimer.stop();
+    }
     emit runningChanged();
 }
 
@@ -714,8 +1180,8 @@ void ServerRunner::updateUsage()
     qint64 memoryUsageKb = 0;
     for (const DWORD pid : serverPids)
     {
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
-                                     FALSE, pid);
+        HANDLE process =
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pid);
         if (!process)
             continue;
 

@@ -7,29 +7,45 @@ set_defaultmode("debug")
 
 set_languages("c++20")
 
+local mingw_qt = "/opt/mingw/qt-sdk/6.11.2/mingw_64"
+local mingw_runtime = "/usr/x86_64-w64-mingw32/bin"
+local is_mingw = is_plat("mingw")
+
 if is_plat("linux") then
     set_config("qt", "/usr/lib/qt6")
-elseif is_plat("windows") then
+elseif is_plat("mingw") then
     set_toolchains("mingw")
     add_syslinks("psapi")
 end
 
+rule("grassy.mingw_run")
+    if is_mingw then
+        on_run(function (target)
+            local target_file = target:targetfile()
+            local dist_file = path.join(
+                path.directory(path.directory(path.directory(target_file))),
+                "dist",
+                path.filename(target_file)
+            )
+            if os.isfile(dist_file) then
+                target_file = dist_file
+            end
+            os.execv("wine", {path.absolute(target_file)}, {
+                curdir = path.directory(target_file)
+            })
+        end)
+    end
+
+target("puclua")
+    set_kind("static")
+    add_files("third_party/lua-5.4.8/src/*.c|lua.c|luac.c|onelua.c")
+    add_includedirs("third_party/lua-5.4.8/src", {public = true})
+    add_defines("LUA_COMPAT_5_2", "LUA_COMPAT_5_1")
+
 local function grassy_common()
     add_rules("qt.quickapp")
-    if is_plat("mingw") then
-        add_packages(
-            "qt6core",
-            "qt6gui",
-            "qt6qml",
-            "qt6quick",
-            "qt6network",
-            "qt6widgets"
-        )
-        add_links("Qt6QuickControls2")
-    end
-    add_frameworks("QtNetwork")
-    add_frameworks("QtQuickControls2")
-    add_frameworks("QtWidgets")
+    add_deps("puclua")
+    add_frameworks("QtNetwork", "QtQuickControls2", "QtWidgets")
     add_files("src/**.hpp")
     add_files("src/**.cpp")
     add_files("src/qml.qrc")
@@ -39,8 +55,35 @@ end
 
 target("grassy")
     grassy_common()
-    before_build(function()
+    add_rules("grassy.mingw_run")
+    add_ldflags("-mconsole", { mode = "debug" })
+    before_build(function(target)
         os.execv("xmake", {"lua", "scripts/generate_qml_qrc.lua"})
+        if is_mingw then
+            target:data_set("qt.rcc", path.absolute("scripts/rcc-no-compress.sh"))
+        end
+    end)
+
+task("linux")
+    set_menu({
+        usage = "xmake linux",
+        description = "Configure and build the native Linux target",
+    })
+    on_run(function()
+        local configure = {
+            "f", "-v", "-c", "-p", "linux",
+            "--qt=/usr/lib/qt6",
+            "-a", "x86_64",
+        }
+        local status = os.execv("xmake", configure)
+        if status ~= 0 then
+            raise("Linux configuration failed")
+        end
+
+        status = os.execv("xmake", {"build", "-v", "grassy"})
+        if status ~= 0 then
+            raise("Linux build failed")
+        end
     end)
 
 task("mingw")
@@ -49,14 +92,15 @@ task("mingw")
         description = "Configure, build, and stage the Windows MinGW target",
     })
     on_run(function()
-        local qt_target = "/opt/mingw/qt-sdk/6.11.2/mingw_64"
-        local build_dir = path.join("build", "mingw", "x86_64", get_config("mode") or "debug")
+        local mode = get_config("mode") or "debug"
+        local build_dir = path.join("build", "mingw", "x86_64", mode)
         local dist_dir = path.join(build_dir, "dist")
 
         local configure = {
             "f", "-v", "-c", "-p", "mingw",
+            "-m", mode,
             "--mingw=/usr",
-            "--qt=" .. qt_target,
+            "--qt=" .. mingw_qt,
             "--qt_host=/usr/lib/qt6",
             "-a", "x86_64",
         }
@@ -72,26 +116,28 @@ task("mingw")
 
         os.rm(dist_dir)
         os.mkdir(dist_dir)
-        os.cp(path.join(build_dir, "grassy.exe"), dist_dir)
 
         local function copy_files(source_dir, pattern, destination)
-            os.mkdir(destination)
             for _, file in ipairs(os.files(path.join(source_dir, pattern))) do
-                os.cp(file, destination)
+                local relative_file = path.relative(file, source_dir)
+                local destination_file = path.join(destination, relative_file)
+                os.mkdir(path.directory(destination_file))
+                os.cp(file, destination_file)
             end
         end
 
-        copy_files(path.join(qt_target, "bin"), "Qt6*.dll", dist_dir)
-        copy_files("/usr/x86_64-w64-mingw32/bin", "libgcc_s_seh-1.dll", dist_dir)
-        copy_files("/usr/x86_64-w64-mingw32/bin", "libstdc++-6.dll", dist_dir)
-        copy_files("/usr/x86_64-w64-mingw32/bin", "libwinpthread-1.dll", dist_dir)
-        os.cp(path.join(qt_target, "qml", "*"), path.join(dist_dir, "qml"))
-        copy_files(
-            path.join(qt_target, "plugins", "platforms"),
-            "*.dll",
-            path.join(dist_dir, "plugins", "platforms")
-        )
-        print("MinGW distribution staged at " .. path.absolute(dist_dir))
+        copy_files(build_dir, "grassy.exe", dist_dir)
+        copy_files(".", "qt.conf", dist_dir)
+        -- Keep every Qt-side dependency beside the executable.  The Qt
+        -- libraries are the obvious ones, but the SDK also ships DLLs such
+        -- as d3dcompiler_47.dll and opengl32sw.dll that can be needed by
+        -- Qt Quick on a clean Windows installation.
+        copy_files(path.join(mingw_qt, "bin"), "*.dll", dist_dir)
+        copy_files(mingw_runtime, "libgcc_s_seh-1.dll", dist_dir)
+        copy_files(mingw_runtime, "libstdc++-6.dll", dist_dir)
+        copy_files(mingw_runtime, "libwinpthread-1.dll", dist_dir)
+        copy_files(path.join(mingw_qt, "qml"), "**", path.join(dist_dir, "qml"))
+        copy_files(path.join(mingw_qt, "plugins"), "**", path.join(dist_dir, "plugins"))
     end)
 
 task("live-reload")

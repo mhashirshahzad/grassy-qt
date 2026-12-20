@@ -1,24 +1,11 @@
-pragma Singleton
 import QtQuick 2.15
+pragma Singleton
 
 QtObject {
-    signal themeTransitionRequested(color oldBackground)
-
-    readonly property var palette: typeof utils !== "undefined" && utils !== null
-        ? utils.themePalette : ({})
-    readonly property string selectedTheme: typeof utils !== "undefined" && utils !== null
-        ? utils.selectedTheme : ""
-    readonly property var themeNames: typeof utils !== "undefined" && utils !== null
-        ? utils.themeNames : []
-
-    function setTheme(name) {
-        if (typeof utils !== "undefined" && utils !== null &&
-                name !== utils.selectedTheme) {
-            themeTransitionRequested(background)
-            utils.setTheme(name)
-        }
-    }
-
+    readonly property var palette: typeof utils !== "undefined" && utils !== null ? utils.themePalette : ({
+    })
+    readonly property string selectedTheme: typeof utils !== "undefined" && utils !== null ? utils.selectedTheme : ""
+    readonly property var themeNames: typeof utils !== "undefined" && utils !== null ? utils.themeNames : []
     readonly property color background: palette.background || "#1a1b26"
     readonly property color surface0: palette.surface0 || background
     readonly property color surface1: palette.surface1 || background
@@ -63,12 +50,42 @@ QtObject {
     readonly property color scrim: palette.scrim || "#73000000"
     readonly property color transparent: "#00000000"
 
-    readonly property FontLoader ubuntu: FontLoader {
+    // Colors for text ON colored surfaces
+    readonly property color onAccent: palette.onAccent || background
+    readonly property color onSuccess: palette.onSuccess || background
+    readonly property color onWarning: palette.onWarning || background
+    readonly property color onFailure: palette.onFailure || background
+    readonly property color onInfo: palette.onInfo || textBright
+
+    // Semantic text colors for labels / messages
+    readonly property color failureText: palette.failureText || failure
+    readonly property color successText: palette.successText || success
+    readonly property color warningText: palette.warningText || warning
+    readonly property color infoText: palette.infoText || info
+    readonly property color accentText: palette.accentText || accent
+
+    // Border radiuses defined by the theme
+    readonly property int radius: palette.radius !== undefined ? Number(palette.radius) : 4
+    readonly property int radiusSmall: palette.radiusSmall !== undefined ? Number(palette.radiusSmall) : 2
+    readonly property int radiusLarge: palette.radiusLarge !== undefined ? Number(palette.radiusLarge) : 6
+    readonly property int radiusPill: palette.radiusPill !== undefined ? Number(palette.radiusPill) : 20
+
+    readonly property FontLoader
+    ubuntu: FontLoader {
         source: "qrc:/fonts/Ubuntu/Ubuntu-Regular.ttf"
     }
-    readonly property FontLoader monoFont: FontLoader {
+
+    readonly property FontLoader
+    monoFont: FontLoader {
         source: "qrc:/fonts/Ubuntu/UbuntuMono-Regular.ttf"
     }
+
     readonly property string monoFamily: monoFont.name
     readonly property string fontFamily: ubuntu.name
+
+    function setTheme(name) {
+        if (typeof utils !== "undefined" && utils !== null && name !== utils.selectedTheme) {
+            utils.setTheme(name);
+        }
+    }
 }

@@ -2,9 +2,13 @@
 
 #include <QObject>
 #include <QProcess>
+#include <QSet>
 #include <QTimer>
 #include <QVariantMap>
+#include <QVariantList>
 #include <QtGlobal>
+
+struct ServerMetadata;
 
 class ServerRunner : public QObject
 {
@@ -15,12 +19,14 @@ class ServerRunner : public QObject
         QString serverFolder READ serverFolder WRITE setServerFolder NOTIFY serverFolderChanged)
     Q_PROPERTY(QString consoleText READ consoleText NOTIFY consoleTextChanged)
     Q_PROPERTY(QString consoleHtml READ consoleHtml NOTIFY consoleHtmlChanged)
-    Q_PROPERTY(QVariantMap themePalette READ themePalette WRITE setThemePalette NOTIFY themePaletteChanged)
+    Q_PROPERTY(
+        QVariantMap themePalette READ themePalette WRITE setThemePalette NOTIFY themePaletteChanged)
     Q_PROPERTY(bool running READ running NOTIFY runningChanged)
     Q_PROPERTY(double cpuUsage READ cpuUsage NOTIFY usageChanged)
     Q_PROPERTY(qint64 memoryUsageKb READ memoryUsageKb NOTIFY usageChanged)
     Q_PROPERTY(qint64 memoryLimitKb READ memoryLimitKb NOTIFY limitsChanged)
     Q_PROPERTY(int port READ port NOTIFY portChanged)
+    Q_PROPERTY(QVariantList players READ players NOTIFY playersChanged)
     Q_PROPERTY(int cpuCoreCount READ cpuCoreCount CONSTANT)
 
   public:
@@ -37,13 +43,16 @@ class ServerRunner : public QObject
     qint64 memoryUsageKb() const;
     qint64 memoryLimitKb() const;
     int port() const;
+    QVariantList players() const;
     int cpuCoreCount() const;
 
     Q_INVOKABLE void start();
     Q_INVOKABLE void stop();
     Q_INVOKABLE void shutdown();
+    Q_INVOKABLE void forceShutdown();
     Q_INVOKABLE void interrupt();
     Q_INVOKABLE void sendCommand(const QString &command);
+    Q_INVOKABLE void refreshPlayers();
     Q_INVOKABLE QString address() const;
 
   signals:
@@ -55,6 +64,7 @@ class ServerRunner : public QObject
     void usageChanged();
     void limitsChanged();
     void portChanged();
+    void playersChanged();
     void outputReceived(const QString &text);
     void themePaletteChanged();
 
@@ -65,11 +75,24 @@ class ServerRunner : public QObject
     void updateUsage();
 
   private:
+    enum class ProcessPurpose
+    {
+        None,
+        Installer,
+        Server
+    };
+
     void setServerFolder(const QString &serverFolder);
     void setThemePalette(const QVariantMap &themePalette);
+    bool startInstaller(const ServerMetadata &metadata);
+    bool ensureServerJar(ServerMetadata &metadata);
+    void launchServerProcess(const ServerMetadata &metadata);
     void updatePort();
     void appendConsole(const QString &text);
     void appendConsoleHtml(const QString &text);
+    void updatePlayersFromFiles();
+    void updatePlayersFromListOutput(const QString &text);
+    void setPlayersOffline();
 
     QString m_serverFolder;
     QString m_serverName;
@@ -77,13 +100,17 @@ class ServerRunner : public QObject
     QString m_consoleHtml;
     QString m_sessionHeader;
     QVariantMap m_themePalette;
+    QString m_playerOutputBuffer;
+    QSet<QString> m_onlinePlayerNames;
 
     QProcess *m_process = nullptr;
+    ProcessPurpose m_processPurpose = ProcessPurpose::None;
     QTimer m_usageTimer;
     double m_cpuUsage = 0.0;
     qint64 m_memoryUsageKb = 0;
     qint64 m_memoryLimitKb = 4 * 1024 * 1024;
     int m_port = 0;
+    QVariantList m_players;
     quint64 m_previousProcessTicks = 0;
     quint64 m_previousSystemTicks = 0;
 };

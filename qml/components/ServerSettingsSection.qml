@@ -1,7 +1,7 @@
+import "../theme"
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
-import "../theme" 1.0
 
 Rectangle {
     id: root
@@ -15,11 +15,11 @@ Rectangle {
     visible: !searchHost || searchHost.matches(searchBlob)
     implicitHeight: sectionLayout.implicitHeight + 20
     color: Theme.surface1
-    radius: 10
-    border.width: 0
+    radius: Theme.radiusSmall
 
     ColumnLayout {
         id: sectionLayout
+
         anchors.fill: parent
         anchors.margins: 12
         spacing: 8
@@ -30,5 +30,7 @@ Rectangle {
             font.bold: true
             color: Theme.text
         }
+
     }
+
 }

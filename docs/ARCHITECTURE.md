@@ -75,7 +75,7 @@ Minecraft Processes   server.properties     ~/.config/grassy
     - `serverProperties(folder)`: Reads raw contents of `server.properties`.
     - `saveServerProperties(folder, contents)`: Writes modified properties back to disk.
     - `setServerProperty(folder, key, value)`: Atomically updates an individual property.
-    - `createStartScript(folder, minRam, maxRam)`: Generates `run.sh` and `run.bat` with the configured JVM flags.
+    - `saveLaunchSettings(folder, minRam, maxRam)`: Saves the server's launch settings to `grassy-meta.lua`.
 
 - **`ServerFilterModel` ([`src/models/serverfiltermodel.hpp`](file:///home/mr-pineapple/Projects/grassy-qt/src/models/serverfiltermodel.hpp))**:
   - Inherits from `QSortFilterProxyModel`.
@@ -92,7 +92,8 @@ Minecraft Processes   server.properties     ~/.config/grassy
   - Manages the lifecycle of the Minecraft Java server process via an internal `QProcess`.
   - **Process Execution Flow**:
     1. Validates working directory and runs `ensureEulaAccepted()`.
-    2. Prefers launching `run.sh` on Unix or `run.bat` on Windows; falls back to locating `server.jar` and executing `java -Xms2G -Xmx4G -jar server.jar nogui`.
+    2. Reads the per-server `grassy-meta.lua` through the statically linked PUC Lua runtime.
+    3. Runs Forge/Fabric first-time installation through `QProcess`, then starts Grassy's internal `--run-lua` mode to execute `grassy-meta.lua` with the bundled PUC Lua runtime. The script prints and executes the Java command; `QProcess` captures its output and controls the process group.
     3. Connects standard output/error signals (`readyReadStandardOutput`, `readyReadStandardError`).
   - **Console Stream & ANSI Parsing**:
     - Converts raw terminal escape sequences and Minecraft color codes into sanitized, Tokyo Night colored HTML spans (`consoleHtml`).
