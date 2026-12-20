@@ -176,6 +176,14 @@ Window {
                             color: Theme.subtext2
                             font.pixelSize: 11
                         }
+
+                        ToolTip.text: root.runner && root.runner.networkUsageAvailable
+                                      ? "This server's TCP traffic"
+                                      : (Qt.platform.os === "windows"
+                                         ? "Run Grassy as administrator to read per-server TCP counters"
+                                         : "Server TCP counters are unavailable")
+                        ToolTip.visible: networkHover.hovered
+                        HoverHandler { id: networkHover }
                     }
 
                 }
