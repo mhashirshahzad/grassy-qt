@@ -1,19 +1,41 @@
-# grassy
+# Grassy
+Grassy - is just a minecraft server runner for the everyday person.
+
+###### Downloading
+Go to the releases page and download it
+https://github.com/mhashirshahzad/grassy-qt/releases
+
+###### Requirements
+- Qt6
+- opengl
+- libc++
+- java (installed and in path)
+
+---
+Notes to use this repository
+
+# Developing :O
+To compile you will need:
+- cpp compiler (g++, clang++, mingw)
+- xmake 
+- qt dev stuff 
+- Qt libraries (.so and .dll)
 
 ## Project layout
 
 ```text
-src/
-├── core/       Shared application utilities and logging
-├── models/     Server list and filtering models
-└── runner/     Java server process and console backend
+src/**.cpp
+contains all the backend code
 
-qml/
-├── components/ Reusable controls and server cards
-├── terminal/   Server console view
-├── theme/      Theme singleton and local QML module metadata
-├── windows/    Secondary windows
-└── Main.qml    Application window
+qml/**.qml
+contains the frontend
+
+third_party/**
+contains lua code which is embeded
+
+scripts/**
+contains utils to be used with or by xmake
+
 ```
 
 ## Build and run
@@ -40,29 +62,18 @@ xmake f -m debug
 ```
 
 ## Windows build
-
-Windows builds use the prebuilt Qt MinGW package in GitHub Actions; neither
-MinGW nor Qt is compiled by this project. The workflow produces a native
-Windows release build with:
+Still have to  figure it out, right now we are using mingw which is not the best idea.
 
 ```sh
-xmake f -p windows -a x86_64 -m release
-xmake
+xmake f -p mingw  \
+        --qt=/opt/mingw/qt-sdk/ \
+        --qt_host=/usr/lib/qt6 \
+        -a x86_64
 ```
+--qt is the qt to cross-compile to (windows)
+--qt_host is the linux  one
 
-To rebuild and run the application whenever project files change:
-
-```sh
-xmake live-reload
-```
-
-The `live-reload` task uses Xmake's watch mode. It rebuilds and restarts the
-application when C++, QML, or resource files change. This is not true
-hot-reloading: QML is embedded in `src/qml.qrc`, so changes require an
-application restart.
-
-## Fish completion
-
+## Shell integration
 Xmake includes dynamic completion for tasks, options, targets, and project
 configuration. Enable Xmake's shell integration once:
 
