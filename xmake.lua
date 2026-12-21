@@ -15,7 +15,7 @@ if is_plat("linux") then
     set_config("qt", "/usr/lib/qt6")
 elseif is_plat("mingw") then
     set_toolchains("mingw")
-    add_syslinks("psapi")
+    add_syslinks("psapi", "iphlpapi")
 end
 
 rule("grassy.mingw_run")
@@ -36,8 +36,15 @@ rule("grassy.mingw_run")
         end)
     end
 
+target("puclua")
+    set_kind("static")
+    add_files("third_party/lua-5.4.8/src/*.c|lua.c|luac.c|onelua.c")
+    add_includedirs("third_party/lua-5.4.8/src", {public = true})
+    add_defines("LUA_COMPAT_5_2", "LUA_COMPAT_5_1")
+
 local function grassy_common()
     add_rules("qt.quickapp")
+    add_deps("puclua")
     add_frameworks("QtNetwork", "QtQuickControls2", "QtWidgets")
     add_files("src/**.hpp")
     add_files("src/**.cpp")

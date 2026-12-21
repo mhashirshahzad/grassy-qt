@@ -227,16 +227,47 @@ bool Utils::copyToClipboard(const QString &text)
 
 void Utils::refreshPublicIp()
 {
-    QNetworkReply *reply =
-        m_networkAccessManager.get(QNetworkRequest(QUrl(QStringLiteral("https://api.ipify.org"))));
+    const QStringList urls = {
+        QStringLiteral("https://api.ipify.org"),
+        QStringLiteral("https://checkip.amazonaws.com"),
+        QStringLiteral("https://icanhazip.com"),
+    };
+    if (!m_publicIp.isEmpty())
+    {
+        m_publicIp.clear();
+        emit publicIpChanged();
+    }
+    requestPublicIp(urls, 0);
+}
+
+void Utils::requestPublicIp(const QStringList &urls, qsizetype index)
+{
+    if (index >= urls.size())
+    {
+        m_publicIp = QStringLiteral("Unavailable");
+        emit publicIpChanged();
+        return;
+    }
+
+    QNetworkRequest request(QUrl(urls[index]));
+    request.setTransferTimeout(8000);
+    QNetworkReply *reply = m_networkAccessManager.get(request);
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply]
+            [this, reply, urls, index]
             {
                 const QString address = QString::fromUtf8(reply->readAll()).trimmed();
+                QHostAddress parsedAddress;
+                const bool succeeded = reply->error() == QNetworkReply::NoError &&
+                                       parsedAddress.setAddress(address);
                 reply->deleteLater();
-                if (address.isEmpty())
+                if (!succeeded)
+                {
+                    qWarning().noquote() << "Public IP lookup failed for" << urls[index] << ":"
+                                         << reply->errorString();
+                    requestPublicIp(urls, index + 1);
                     return;
-                m_publicIp = address;
+                }
+                m_publicIp = parsedAddress.toString();
                 emit publicIpChanged();
             });
 }

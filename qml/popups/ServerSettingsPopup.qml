@@ -67,9 +67,9 @@ CustomPopup {
         return false;
     }
 
-    function createStartScript() {
-        if (!modelObject || !modelObject.createStartScript(serverFolder, minimumMemory, maximumMemory, javaExecutable)) {
-            errorMessage = "Enter valid Java and memory values.";
+    function saveLaunchSettings() {
+        if (!modelObject || !modelObject.saveLaunchSettings(serverFolder, minimumMemory, maximumMemory, javaExecutable)) {
+            errorMessage = "Could not save grassy-meta.lua. Check the Lua configuration and launch values.";
             return false;
         }
         errorMessage = "";
@@ -78,8 +78,12 @@ CustomPopup {
 
     function openEditor() {
         values = readProperties(modelObject ? modelObject.serverProperties(serverFolder) : "");
-        if (modelObject && modelObject.readStartScript) {
-            const startSettings = modelObject.readStartScript(serverFolder);
+        if (modelObject && modelObject.readLaunchSettings) {
+            const startSettings = modelObject.readLaunchSettings(serverFolder);
+            if (startSettings.error) {
+                errorMessage = startSettings.error;
+                return ;
+            }
             if (startSettings.minMemory)
                 minimumMemory = startSettings.minMemory;
 
@@ -95,7 +99,7 @@ CustomPopup {
     }
 
     function save() {
-        if (!createStartScript())
+        if (!saveLaunchSettings())
             return ;
 
         if (!modelObject) {
@@ -142,7 +146,7 @@ CustomPopup {
             }
 
             Label {
-                text: "Configure how this server behaves. Changes are saved to server.properties, run.sh, and run.bat."
+                text: "Configure how this server behaves. Changes are saved to server.properties and grassy-meta.lua."
                 color: Theme.subtext
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true

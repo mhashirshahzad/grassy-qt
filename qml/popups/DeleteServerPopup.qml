@@ -47,19 +47,15 @@ CustomPopup {
             Layout.fillWidth: true
             font.pixelSize: 16
             text: "Delete \"%1\" and all of its files permanently?".arg(root.serverName)
+            color: Theme.subtext
             wrapMode: Text.WordWrap
             horizontalAlignment: Text.AlignHCenter
         }
 
-        Label {
-            text: root.errorMessage
-            color: Theme.failureText
-            visible: false
-        }
 
-        Item {
-            Layout.fillHeight: true
-        }
+        // Item {
+        //     Layout.fillHeight: true
+        // }
 
         RowLayout {
             Layout.alignment: Qt.AlignCenter

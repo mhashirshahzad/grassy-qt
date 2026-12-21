@@ -1,4 +1,5 @@
 #include <QApplication>
+#include <QCoreApplication>
 #include <QDebug>
 #include <QKeyEvent>
 #include <QTimer>
@@ -8,10 +9,7 @@
 #include <QQmlApplicationEngine>
 #include <QtQuickControls2/QQuickStyle>
 #include <QtQml/qqml.h>
-
-#ifdef Q_OS_WIN
-#include <cstdio>
-#endif
+#include <lua.hpp>
 
 #include "models/serverfiltermodel.hpp"
 #include "models/servermodel.hpp"
@@ -19,6 +17,7 @@
 #include "downloader/serverdownloader.hpp"
 #include "core/utils.hpp"
 #include "core/logging.hpp"
+#include "core/args.hpp"
 
 namespace
 {
@@ -50,10 +49,14 @@ class QmlReloadFilter final : public QObject
   private:
     std::function<void()> m_reload;
 };
+
 } // namespace
 
 int main(int argc, char *argv[])
 {
+    if (argc > 1)
+        return handleArgs(argc, argv);
+
 #ifdef Q_OS_WIN
     qInstallMessageHandler(
         [](QtMsgType, const QMessageLogContext &, const QString &message)

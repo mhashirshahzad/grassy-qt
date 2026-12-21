@@ -1,6 +1,7 @@
 #include "serverrunner.hpp"
 #include "playerdata.hpp"
 #include "../core/serverconfig.hpp"
+#include "../core/servermetadata.hpp"
 #include "qobject.h"
 
 #include <QDir>
@@ -13,18 +14,39 @@
 #include <QHash>
 #include <QSet>
 #include <QRegularExpression>
-#include <QSettings>
 #include <QThread>
 #include <QPointer>
+#include <QStandardPaths>
+#include <QCoreApplication>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstring>
+
+#ifdef Q_OS_UNIX
+#include <signal.h>
+#include <unistd.h>
+#endif
 
 #ifdef Q_OS_LINUX
-#include <signal.h>
-#include <QFile>
 #include <sys/prctl.h>
-#include <unistd.h>
+#include <sys/socket.h>
+#include <linux/inet_diag.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/sock_diag.h>
+#include <linux/tcp.h>
+#include <netinet/in.h>
+#include <sys/time.h>
 #elif defined(Q_OS_WIN)
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #include <windows.h>
+#include <iphlpapi.h>
 #include <psapi.h>
+#include <tcpestats.h>
+#include <tcpmib.h>
 #include <tlhelp32.h>
 #endif
 
@@ -174,7 +196,10 @@ QString ansiToHtml(const QString &text, const QVariantMap &palette)
 qint64 javaMemoryLimitKb(const QString &command)
 {
     static const QRegularExpression memoryOption(QStringLiteral(R"(-Xmx(\d+)([kKmMgGtT]?))"));
-    const auto match = memoryOption.match(command);
+    auto matches = memoryOption.globalMatch(command);
+    QRegularExpressionMatch match;
+    while (matches.hasNext())
+        match = matches.next();
     if (!match.hasMatch())
         return 4 * 1024 * 1024;
 
@@ -197,32 +222,281 @@ qint64 javaMemoryLimitKb(const QString &command)
     return qMax<qint64>(1, amount / 1024);
 }
 
-qint64 configuredMemoryLimitKb(const QString &serverFolder, const QString &scriptText)
-{
-    static const QRegularExpression explicitMemoryOption(
-        QStringLiteral(R"(-Xmx\d+[kKmMgGtT]?)"));
-    if (explicitMemoryOption.match(scriptText).hasMatch())
-        return javaMemoryLimitKb(scriptText);
+using TcpCounters = QHash<QString, QPair<quint64, quint64>>;
 
-    QSettings metadata(QDir(serverFolder).filePath(QStringLiteral("grassy-meta.ini")),
-                       QSettings::IniFormat);
-    const QString configuredMaximum =
-        metadata.value(QStringLiteral("launch/maximum_memory")).toString().trimmed();
-    return configuredMaximum.isEmpty()
-               ? javaMemoryLimitKb(scriptText)
-               : javaMemoryLimitKb(QStringLiteral("-Xmx%1").arg(configuredMaximum));
+#ifdef Q_OS_LINUX
+QSet<quint64> socketInodesForProcesses(const QSet<qint64> &processIds)
+{
+    QSet<quint64> inodes;
+    for (const qint64 processId : processIds)
+    {
+        QDir descriptorDirectory(QStringLiteral("/proc/%1/fd").arg(processId));
+        const QFileInfoList descriptors =
+            descriptorDirectory.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot);
+        for (const QFileInfo &descriptor : descriptors)
+        {
+            const QString target = descriptor.symLinkTarget();
+            if (!target.startsWith(QStringLiteral("socket:[")) || !target.endsWith(']'))
+                continue;
+            bool ok = false;
+            const quint64 inode = target.mid(8, target.size() - 9).toULongLong(&ok);
+            if (ok)
+                inodes.insert(inode);
+        }
+    }
+    return inodes;
 }
+
+bool readLinuxTcpCountersForFamily(int descriptor, quint8 family, const QSet<quint64> &inodes,
+                                   TcpCounters &counters)
+{
+    struct
+    {
+        nlmsghdr header;
+        inet_diag_req_v2 request;
+    } message{};
+    message.header.nlmsg_len = NLMSG_LENGTH(sizeof(inet_diag_req_v2));
+    message.header.nlmsg_type = SOCK_DIAG_BY_FAMILY;
+    message.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    message.header.nlmsg_seq = family;
+    message.request.sdiag_family = family;
+    message.request.sdiag_protocol = IPPROTO_TCP;
+    message.request.idiag_ext = 1 << (INET_DIAG_INFO - 1);
+    message.request.idiag_states = ~0U;
+
+    sockaddr_nl kernelAddress{};
+    kernelAddress.nl_family = AF_NETLINK;
+    if (sendto(descriptor, &message, message.header.nlmsg_len, 0,
+               reinterpret_cast<sockaddr *>(&kernelAddress), sizeof(kernelAddress)) < 0)
+        return false;
+
+    char buffer[65536];
+    bool finished = false;
+    while (!finished)
+    {
+        const ssize_t received = recv(descriptor, buffer, sizeof(buffer), 0);
+        if (received <= 0)
+            return false;
+
+        int remaining = static_cast<int>(received);
+        for (nlmsghdr *header = reinterpret_cast<nlmsghdr *>(buffer);
+             NLMSG_OK(header, remaining); header = NLMSG_NEXT(header, remaining))
+        {
+            if (header->nlmsg_seq != family)
+                continue;
+            if (header->nlmsg_type == NLMSG_DONE)
+            {
+                finished = true;
+                break;
+            }
+            if (header->nlmsg_type == NLMSG_ERROR)
+                return false;
+            if (header->nlmsg_type != SOCK_DIAG_BY_FAMILY ||
+                header->nlmsg_len < NLMSG_LENGTH(sizeof(inet_diag_msg)))
+                continue;
+
+            const auto *socketInfo = static_cast<const inet_diag_msg *>(NLMSG_DATA(header));
+            const quint64 inode = socketInfo->idiag_inode;
+            if (!inodes.contains(inode))
+                continue;
+
+            int attributesLength =
+                static_cast<int>(NLMSG_PAYLOAD(header, sizeof(inet_diag_msg)));
+            auto *attribute = reinterpret_cast<rtattr *>(
+                reinterpret_cast<char *>(NLMSG_DATA(header)) + NLMSG_ALIGN(sizeof(inet_diag_msg)));
+            for (; RTA_OK(attribute, attributesLength);
+                 attribute = RTA_NEXT(attribute, attributesLength))
+            {
+                const auto requiredBytes = offsetof(tcp_info, tcpi_bytes_received) + sizeof(quint64);
+                if (attribute->rta_type != INET_DIAG_INFO || RTA_PAYLOAD(attribute) < requiredBytes)
+                    continue;
+
+                tcp_info stats{};
+                const size_t copyLength = qMin<size_t>(RTA_PAYLOAD(attribute), sizeof(stats));
+                std::memcpy(&stats, RTA_DATA(attribute), copyLength);
+                counters.insert(QString::number(inode),
+                                {stats.tcpi_bytes_received, stats.tcpi_bytes_acked});
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+bool readServerTcpCounters(const QSet<qint64> &processIds, TcpCounters &counters)
+{
+    const QSet<quint64> inodes = socketInodesForProcesses(processIds);
+    if (inodes.isEmpty())
+        return true;
+
+    const int descriptor = socket(AF_NETLINK, SOCK_RAW, NETLINK_SOCK_DIAG);
+    if (descriptor < 0)
+        return false;
+
+    timeval timeout{};
+    timeout.tv_usec = 250000;
+    setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    const bool success = readLinuxTcpCountersForFamily(descriptor, AF_INET, inodes, counters) &&
+                         readLinuxTcpCountersForFamily(descriptor, AF_INET6, inodes, counters);
+    close(descriptor);
+    return success;
+}
+#elif defined(Q_OS_WIN)
+bool queryTcpTable(ULONG addressFamily, QByteArray &storage)
+{
+    DWORD size = 0;
+    DWORD result = GetExtendedTcpTable(nullptr, &size, FALSE, addressFamily,
+                                       TCP_TABLE_OWNER_PID_ALL, 0);
+    if (result != ERROR_INSUFFICIENT_BUFFER && result != NO_ERROR)
+        return false;
+    if (size == 0)
+        return true;
+
+    storage.resize(static_cast<qsizetype>(size));
+    result = GetExtendedTcpTable(storage.data(), &size, FALSE, addressFamily,
+                                 TCP_TABLE_OWNER_PID_ALL, 0);
+    return result == NO_ERROR;
+}
+
+bool readWindowsTcpConnectionStats(const MIB_TCPROW &row, const QString &key,
+                                   TcpCounters &counters)
+{
+    TCP_ESTATS_DATA_RW_v0 request{};
+    request.EnableCollection = TRUE;
+    if (SetPerTcpConnectionEStats(const_cast<PMIB_TCPROW>(&row), TcpConnectionEstatsData,
+                                  reinterpret_cast<PUCHAR>(&request), 0, sizeof(request), 0) !=
+        NO_ERROR)
+        return false;
+
+    TCP_ESTATS_DATA_RW_v0 status{};
+    TCP_ESTATS_DATA_ROD_v0 stats{};
+    if (GetPerTcpConnectionEStats(const_cast<PMIB_TCPROW>(&row), TcpConnectionEstatsData,
+                                  reinterpret_cast<PUCHAR>(&status), 0, sizeof(status), nullptr, 0,
+                                  0, reinterpret_cast<PUCHAR>(&stats), 0, sizeof(stats)) != NO_ERROR ||
+        !status.EnableCollection)
+        return false;
+
+    counters.insert(key, {stats.DataBytesIn, stats.DataBytesOut});
+    return true;
+}
+
+bool readWindowsTcpConnectionStats(const MIB_TCP6ROW &row, const QString &key,
+                                   TcpCounters &counters)
+{
+    TCP_ESTATS_DATA_RW_v0 request{};
+    request.EnableCollection = TRUE;
+    if (SetPerTcp6ConnectionEStats(const_cast<PMIB_TCP6ROW>(&row), TcpConnectionEstatsData,
+                                   reinterpret_cast<PUCHAR>(&request), 0, sizeof(request), 0) !=
+        NO_ERROR)
+        return false;
+
+    TCP_ESTATS_DATA_RW_v0 status{};
+    TCP_ESTATS_DATA_ROD_v0 stats{};
+    if (GetPerTcp6ConnectionEStats(const_cast<PMIB_TCP6ROW>(&row), TcpConnectionEstatsData,
+                                   reinterpret_cast<PUCHAR>(&status), 0, sizeof(status), nullptr, 0,
+                                   0, reinterpret_cast<PUCHAR>(&stats), 0, sizeof(stats)) !=
+            NO_ERROR ||
+        !status.EnableCollection)
+        return false;
+
+    counters.insert(key, {stats.DataBytesIn, stats.DataBytesOut});
+    return true;
+}
+
+bool readServerTcpCounters(const QSet<DWORD> &processIds, TcpCounters &counters)
+{
+    QByteArray ipv4Storage;
+    if (!queryTcpTable(AF_INET, ipv4Storage))
+        return false;
+    if (!ipv4Storage.isEmpty())
+    {
+        const auto *table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID *>(ipv4Storage.constData());
+        for (DWORD index = 0; index < table->dwNumEntries; ++index)
+        {
+            const MIB_TCPROW_OWNER_PID &connection = table->table[index];
+            if (!processIds.contains(connection.dwOwningPid) ||
+                connection.dwState != MIB_TCP_STATE_ESTAB)
+                continue;
+
+            MIB_TCPROW row{};
+            row.dwState = connection.dwState;
+            row.dwLocalAddr = connection.dwLocalAddr;
+            row.dwLocalPort = connection.dwLocalPort;
+            row.dwRemoteAddr = connection.dwRemoteAddr;
+            row.dwRemotePort = connection.dwRemotePort;
+            const QString key = QStringLiteral("4:%1:%2:%3:%4:%5")
+                                    .arg(connection.dwOwningPid)
+                                    .arg(connection.dwLocalAddr)
+                                    .arg(connection.dwLocalPort)
+                                    .arg(connection.dwRemoteAddr)
+                                    .arg(connection.dwRemotePort);
+            if (!readWindowsTcpConnectionStats(row, key, counters))
+                return false;
+        }
+    }
+
+    QByteArray ipv6Storage;
+    if (!queryTcpTable(AF_INET6, ipv6Storage))
+        return false;
+    if (!ipv6Storage.isEmpty())
+    {
+        const auto *table = reinterpret_cast<const MIB_TCP6TABLE_OWNER_PID *>(ipv6Storage.constData());
+        for (DWORD index = 0; index < table->dwNumEntries; ++index)
+        {
+            const MIB_TCP6ROW_OWNER_PID &connection = table->table[index];
+            if (!processIds.contains(connection.dwOwningPid) ||
+                connection.dwState != MIB_TCP_STATE_ESTAB)
+                continue;
+
+            MIB_TCP6ROW row{};
+            std::memcpy(row.ucLocalAddr, connection.ucLocalAddr, sizeof(row.ucLocalAddr));
+            row.dwLocalScopeId = connection.dwLocalScopeId;
+            row.dwLocalPort = connection.dwLocalPort;
+            std::memcpy(row.ucRemoteAddr, connection.ucRemoteAddr, sizeof(row.ucRemoteAddr));
+            row.dwRemoteScopeId = connection.dwRemoteScopeId;
+            row.dwRemotePort = connection.dwRemotePort;
+            row.dwState = connection.dwState;
+            const QString key = QStringLiteral("6:%1:%2:%3:%4:%5:%6")
+                                    .arg(connection.dwOwningPid)
+                                    .arg(QString::fromLatin1(QByteArray(
+                                        reinterpret_cast<const char *>(connection.ucLocalAddr), 16)
+                                                                  .toHex()))
+                                    .arg(connection.dwLocalPort)
+                                    .arg(QString::fromLatin1(QByteArray(
+                                        reinterpret_cast<const char *>(connection.ucRemoteAddr), 16)
+                                                                  .toHex()))
+                                    .arg(connection.dwRemotePort)
+                                    .arg(connection.dwLocalScopeId + connection.dwRemoteScopeId);
+            if (!readWindowsTcpConnectionStats(row, key, counters))
+                return false;
+        }
+    }
+    return true;
+}
+
+bool terminateProcessTree(qint64 processId)
+{
+    const QString taskkill = QStandardPaths::findExecutable(QStringLiteral("taskkill"));
+    return processId > 0 && !taskkill.isEmpty() &&
+           QProcess::startDetached(taskkill,
+                                   {QStringLiteral("/PID"), QString::number(processId),
+                                    QStringLiteral("/T"), QStringLiteral("/F")});
+}
+#endif
+
 } // namespace
 
 ServerRunner::ServerRunner(QObject *parent) : QObject(parent), m_process(new QProcess(this))
 {
     m_process->setProcessChannelMode(QProcess::MergedChannels);
-#ifdef Q_OS_LINUX
+#ifdef Q_OS_UNIX
     m_process->setChildProcessModifier(
         []
         {
             setpgid(0, 0);
+#ifdef Q_OS_LINUX
             prctl(PR_SET_PDEATHSIG, SIGTERM);
+#endif
         });
 #endif
     connect(m_process, &QProcess::readyRead, this, &ServerRunner::readOutput);
@@ -276,6 +550,12 @@ qint64 ServerRunner::memoryUsageKb() const { return m_memoryUsageKb; }
 
 qint64 ServerRunner::memoryLimitKb() const { return m_memoryLimitKb; }
 
+qint64 ServerRunner::downloadSpeedBytesPerSec() const { return m_downloadSpeedBytesPerSec; }
+
+qint64 ServerRunner::uploadSpeedBytesPerSec() const { return m_uploadSpeedBytesPerSec; }
+
+bool ServerRunner::networkUsageAvailable() const { return m_networkUsageAvailable; }
+
 int ServerRunner::port() const { return m_port; }
 
 QVariantList ServerRunner::players() const { return m_players; }
@@ -311,6 +591,153 @@ QString ServerRunner::address() const
     return QStringLiteral("127.0.0.1:%1").arg(m_port);
 }
 
+bool ServerRunner::startInstaller(const ServerMetadata &metadata)
+{
+    const QString type = metadata.type.toLower();
+    QStringList arguments{QStringLiteral("-jar")};
+    QString installerFile;
+    if (type == QStringLiteral("forge"))
+    {
+        installerFile = QStringLiteral("forge-installer.jar");
+        arguments << installerFile << QStringLiteral("--installServer");
+    }
+    else if (type == QStringLiteral("fabric"))
+    {
+        installerFile = QStringLiteral("fabric-installer.jar");
+        arguments << installerFile << QStringLiteral("server") << QStringLiteral("-mcversion")
+                  << metadata.minecraftVersion << QStringLiteral("-loader")
+                  << metadata.loaderVersion << QStringLiteral("-downloadMinecraft");
+    }
+    else
+    {
+        appendConsole(
+            QStringLiteral("Error: unsupported installer type '%1'\n").arg(metadata.type));
+        return false;
+    }
+
+    if (!QFileInfo::exists(QDir(m_serverFolder).filePath(installerFile)))
+    {
+        appendConsole(QStringLiteral("Error: %1 not found\n").arg(installerFile));
+        return false;
+    }
+
+    m_processPurpose = ProcessPurpose::Installer;
+    appendConsole(QStringLiteral("Installing %1 server...\n").arg(metadata.type));
+    appendConsole(QStringLiteral("Running %1 %2\n")
+                      .arg(metadata.javaBinary, arguments.join(QLatin1Char(' '))));
+    m_process->start(metadata.javaBinary, arguments);
+    emit runningChanged();
+    return true;
+}
+
+bool ServerRunner::ensureServerJar(ServerMetadata &metadata)
+{
+    QDir serverDirectory(m_serverFolder);
+    const QString destination = serverDirectory.filePath(metadata.jar);
+    if (QFileInfo::exists(destination))
+        return true;
+
+    QStringList candidates = serverDirectory.entryList({QStringLiteral("minecraft_server*.jar"),
+                                                        QStringLiteral("fabric-server-launch.jar"),
+                                                        QStringLiteral("*.jar")},
+                                                       QDir::Files, QDir::Name);
+    candidates.removeAll(QStringLiteral("forge-installer.jar"));
+    candidates.removeAll(QStringLiteral("fabric-installer.jar"));
+    if (candidates.isEmpty())
+        return false;
+
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [](const QString &left, const QString &right)
+                     {
+                         const auto rank = [](const QString &name)
+                         {
+                             if (name.startsWith(QStringLiteral("minecraft_server")))
+                                 return 0;
+                             if (name == QStringLiteral("fabric-server-launch.jar"))
+                                 return 1;
+                             return 2;
+                         };
+                         return rank(left) < rank(right);
+                     });
+
+    if (!serverDirectory.rename(candidates.constFirst(), metadata.jar))
+        return false;
+    return writeServerMetadata(m_serverFolder, metadata);
+}
+
+void ServerRunner::launchServerProcess(const ServerMetadata &metadata)
+{
+    const QString argsFile = QDir(m_serverFolder).filePath(metadata.argsFile);
+    const bool useArgsFile = !metadata.argsFile.isEmpty() && QFileInfo::exists(argsFile);
+
+    ServerMetadata configured = metadata;
+    if (!metadata.argsFile.isEmpty() && !useArgsFile)
+    {
+        appendConsole(QStringLiteral("Error: JVM arguments file not found: %1\n").arg(argsFile));
+        m_processPurpose = ProcessPurpose::None;
+        emit runningChanged();
+        return;
+    }
+    if (metadata.argsFile.isEmpty() && !ensureServerJar(configured))
+    {
+        appendConsole(
+            QStringLiteral("Error: could not find a server JAR in %1\n").arg(m_serverFolder));
+        m_processPurpose = ProcessPurpose::None;
+        emit runningChanged();
+        return;
+    }
+
+    QStringList arguments = configured.jvmArguments;
+    if (useArgsFile)
+    {
+        arguments.append(QStringLiteral("@%1").arg(metadata.argsFile));
+    }
+    else
+    {
+        arguments.prepend(QStringLiteral("-Xmx%1").arg(metadata.maximumMemory));
+        arguments.prepend(QStringLiteral("-Xms%1").arg(metadata.minimumMemory));
+        arguments << QStringLiteral("-jar") << QDir(m_serverFolder).filePath(configured.jar);
+    }
+    arguments.append(metadata.serverArguments);
+
+    const QString scriptPath =
+        QFileInfo(QDir(m_serverFolder).filePath(QStringLiteral("grassy-meta.lua")))
+            .absoluteFilePath();
+    if (!QFileInfo::exists(scriptPath))
+    {
+        appendConsole("Error: grassy-meta.lua not found\n");
+        m_processPurpose = ProcessPurpose::None;
+        emit runningChanged();
+        return;
+    }
+
+    m_sessionHeader = QStringLiteral("Starting server with grassy-meta.lua\n\n");
+    m_consoleText = m_sessionHeader;
+    m_consoleHtml = ansiToHtml(m_sessionHeader, m_themePalette);
+    emit consoleTextChanged();
+    emit consoleHtmlChanged();
+
+    static const QRegularExpression explicitMemoryOption(QStringLiteral(R"(-Xmx\d+[kKmMgGtT]?)"));
+    const QString commandArguments = arguments.join(QLatin1Char(' '));
+    const qint64 memoryLimitKb =
+        explicitMemoryOption.match(commandArguments).hasMatch()
+            ? javaMemoryLimitKb(commandArguments)
+            : javaMemoryLimitKb(QStringLiteral("-Xmx%1").arg(metadata.maximumMemory));
+    if (m_memoryLimitKb != memoryLimitKb)
+    {
+        m_memoryLimitKb = memoryLimitKb;
+        emit limitsChanged();
+    }
+
+    m_processPurpose = ProcessPurpose::Server;
+    const QString grassyExecutable = QCoreApplication::applicationFilePath();
+    appendConsole(QStringLiteral("Running embedded Lua launcher: %1 --run-lua %2\n")
+                      .arg(grassyExecutable, scriptPath));
+    m_process->start(grassyExecutable, {QStringLiteral("--run-lua"), scriptPath});
+    m_usageTimer.start();
+    emit runningChanged();
+}
+
 void ServerRunner::start()
 {
     if (running())
@@ -326,6 +753,12 @@ void ServerRunner::start()
     m_previousSystemTicks = 0;
     m_cpuUsage = 0.0;
     m_memoryUsageKb = 0;
+    m_downloadSpeedBytesPerSec = 0;
+    m_uploadSpeedBytesPerSec = 0;
+    m_networkUsageAvailable = false;
+    m_previousNetworkCounters.clear();
+    m_networkSampleTimer.invalidate();
+    emit networkUsageChanged();
     emit consoleTextChanged();
     emit consoleHtmlChanged();
     emit playersChanged();
@@ -349,70 +782,32 @@ void ServerRunner::start()
     }
 
     m_process->setWorkingDirectory(m_serverFolder);
-
-    const QString unixScript = QDir(m_serverFolder).filePath(QStringLiteral("run.sh"));
-    const QString windowsScript = QDir(m_serverFolder).filePath(QStringLiteral("run.bat"));
-#ifdef Q_OS_WIN
-    const QString runScript = QFileInfo::exists(windowsScript) ? windowsScript : unixScript;
-#else
-    const QString runScript = QFileInfo::exists(unixScript) ? unixScript : windowsScript;
-#endif
-    if (QFileInfo::exists(runScript))
+    m_processPurpose = ProcessPurpose::None;
+    ServerMetadata metadata = readServerMetadata(m_serverFolder);
+    if (!metadata.error.isEmpty())
     {
-        QFile script(runScript);
-        QString scriptText;
-        if (script.open(QIODevice::ReadOnly | QIODevice::Text))
-            scriptText = QString::fromUtf8(script.readAll());
-
-        m_sessionHeader = QStringLiteral(
-                              "Running %1\n\n--- %1 source (values resolve from grassy-meta.ini) ---\n%2"
-                              "\n--- end %1 source ---\n")
-                              .arg(QFileInfo(runScript).fileName(), scriptText);
-        m_consoleText = m_sessionHeader;
-        m_consoleHtml = ansiToHtml(m_sessionHeader, m_themePalette);
-        emit consoleTextChanged();
-        emit consoleHtmlChanged();
-
-        const qint64 memoryLimitKb = configuredMemoryLimitKb(m_serverFolder, scriptText);
-
-        if (m_memoryLimitKb != memoryLimitKb)
-        {
-            m_memoryLimitKb = memoryLimitKb;
-            emit limitsChanged();
-        }
-#ifdef Q_OS_WIN
-        m_process->start(QStringLiteral("cmd.exe"),
-                         {QStringLiteral("/C"), QStringLiteral("call"), runScript});
-#else
-        m_process->start(QStringLiteral("/bin/sh"), {runScript});
-#endif
+        appendConsole(QStringLiteral("Error: %1\n").arg(metadata.error));
+        return;
     }
+
+    if (!writeServerMetadata(m_serverFolder, metadata))
+    {
+        appendConsole("Error: unable to write grassy-meta.lua\n");
+        return;
+    }
+
+    const qint64 memoryLimitKb =
+        javaMemoryLimitKb(QStringLiteral("-Xmx%1").arg(metadata.maximumMemory));
+    if (m_memoryLimitKb != memoryLimitKb)
+    {
+        m_memoryLimitKb = memoryLimitKb;
+        emit limitsChanged();
+    }
+
+    if (metadata.installed)
+        launchServerProcess(metadata);
     else
-    {
-        const QString jar = QDir(m_serverFolder).filePath(QStringLiteral("server.jar"));
-        if (!QFileInfo::exists(jar))
-        {
-            appendConsole("Error: server.jar not found\n");
-            return;
-        }
-        const QStringList args{"-Xms2G", "-Xmx4G", "-jar", jar, "nogui"};
-        const QString command = QStringLiteral("java %1").arg(args.join(QLatin1Char(' ')));
-        m_sessionHeader = QStringLiteral("Running %1\n").arg(command);
-        m_consoleText = m_sessionHeader;
-        m_consoleHtml = ansiToHtml(m_sessionHeader, m_themePalette);
-        emit consoleTextChanged();
-        emit consoleHtmlChanged();
-
-        const qint64 memoryLimitKb = javaMemoryLimitKb(args.join(' '));
-        if (m_memoryLimitKb != memoryLimitKb)
-        {
-            m_memoryLimitKb = memoryLimitKb;
-            emit limitsChanged();
-        }
-        m_process->start("java", args);
-    }
-    emit runningChanged();
-    m_usageTimer.start();
+        startInstaller(metadata);
 }
 
 void ServerRunner::stop()
@@ -420,6 +815,13 @@ void ServerRunner::stop()
     if (!running())
     {
         appendConsole("No server running\n");
+        return;
+    }
+
+    if (m_processPurpose == ProcessPurpose::Installer)
+    {
+        appendConsole("Stopping server installer...\n");
+        m_process->terminate();
         return;
     }
 
@@ -431,28 +833,45 @@ void ServerRunner::shutdown()
     if (!running())
         return;
 
+    if (m_processPurpose == ProcessPurpose::Installer)
+    {
+        m_process->terminate();
+        return;
+    }
+
     sendCommand("stop");
 
     const qint64 processId = m_process->processId();
     QPointer<ServerRunner> self(this);
-    QTimer::singleShot(3500, this, [self, processId]() {
+    QTimer::singleShot(3500, this,
+                       [self, processId]()
+                       {
         if (!self || !self->running())
             return;
-#ifdef Q_OS_LINUX
+#ifdef Q_OS_UNIX
         if (processId > 0)
             ::kill(-static_cast<pid_t>(processId), SIGTERM);
         else
             self->m_process->terminate();
+#elif defined(Q_OS_WIN)
+        if (!terminateProcessTree(processId))
+            self->m_process->terminate();
 #else
         self->m_process->terminate();
 #endif
-        QTimer::singleShot(2000, self, [self, processId]() {
+                           QTimer::singleShot(2000, self,
+                                              [self, processId]()
+                                              {
             if (!self || !self->running())
                 return;
-#ifdef Q_OS_LINUX
+#ifdef Q_OS_UNIX
             if (processId > 0)
-                ::kill(-static_cast<pid_t>(processId), SIGKILL);
+                                                      ::kill(-static_cast<pid_t>(processId),
+                                                             SIGKILL);
             else
+                self->m_process->kill();
+#elif defined(Q_OS_WIN)
+            if (!terminateProcessTree(processId))
                 self->m_process->kill();
 #else
             self->m_process->kill();
@@ -470,11 +889,14 @@ void ServerRunner::forceShutdown()
     if (!running())
         return;
 
-#ifdef Q_OS_LINUX
+#ifdef Q_OS_UNIX
     const qint64 processId = m_process->processId();
     if (processId > 0)
         ::kill(-static_cast<pid_t>(processId), SIGKILL);
     else
+        m_process->kill();
+#elif defined(Q_OS_WIN)
+    if (!terminateProcessTree(m_process->processId()))
         m_process->kill();
 #else
     m_process->kill();
@@ -492,7 +914,10 @@ void ServerRunner::interrupt()
         return;
 
 #ifdef Q_OS_UNIX
-    ::kill(static_cast<pid_t>(m_process->processId()), SIGINT);
+    ::kill(-static_cast<pid_t>(m_process->processId()), SIGINT);
+#elif defined(Q_OS_WIN)
+    if (!terminateProcessTree(m_process->processId()))
+        m_process->terminate();
 #else
     m_process->terminate();
 #endif
@@ -532,8 +957,8 @@ void ServerRunner::updatePlayersFromListOutput(const QString &text)
     static const QRegularExpression listLine(
         QStringLiteral(R"(There are \d+ of a max of \d+ players online:\s*(.*)$)"),
         QRegularExpression::CaseInsensitiveOption);
-    static const QRegularExpression saveComplete(
-        QStringLiteral(R"(Saved the game\b)"), QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression saveComplete(QStringLiteral(R"(Saved the game\b)"),
+                                                 QRegularExpression::CaseInsensitiveOption);
     static const QRegularExpression refreshEvent(
         QStringLiteral(R"(\b(?:joined the game|left the game|disconnected|system ?chat)\b)"),
         QRegularExpression::CaseInsensitiveOption);
@@ -610,7 +1035,8 @@ void ServerRunner::appendConsole(const QString &text)
     constexpr qsizetype maxConsoleChars = 400'000;
     if (m_consoleText.size() > maxConsoleChars)
     {
-        const qsizetype cutIndex = m_consoleText.indexOf(QLatin1Char('\n'), m_consoleText.size() - maxConsoleChars / 2);
+        const qsizetype cutIndex =
+            m_consoleText.indexOf(QLatin1Char('\n'), m_consoleText.size() - maxConsoleChars / 2);
         if (cutIndex > 0)
         {
             m_consoleText = m_sessionHeader + m_consoleText.mid(cutIndex + 1);
@@ -637,7 +1063,8 @@ void ServerRunner::updatePlayersFromFiles()
             for (const QJsonValue &value : document.array())
             {
                 const QJsonObject player = value.toObject();
-                const QString uuid = player.value(QStringLiteral("uuid")).toString()
+                const QString uuid = player.value(QStringLiteral("uuid"))
+                                         .toString()
                                          .remove(QLatin1Char('-'))
                                          .toLower();
                 if (!uuid.isEmpty())
@@ -655,7 +1082,8 @@ void ServerRunner::updatePlayersFromFiles()
             for (const QJsonValue &value : document.array())
             {
                 const QJsonObject player = value.toObject();
-                const QString uuid = player.value(QStringLiteral("uuid")).toString()
+                const QString uuid = player.value(QStringLiteral("uuid"))
+                                         .toString()
                                          .remove(QLatin1Char('-'))
                                          .toLower();
                 if (!uuid.isEmpty())
@@ -668,19 +1096,19 @@ void ServerRunner::updatePlayersFromFiles()
     QHash<QString, QVariantList> inventories;
     QHash<QString, QDateTime> playerDataModifiedTimes;
     const auto collectPlayerData =
-        [&playerDataUuids, &inventories, &playerDataModifiedTimes](const QString &worldFolder) {
+        [&playerDataUuids, &inventories, &playerDataModifiedTimes](const QString &worldFolder)
+    {
         const QStringList relativeDirectories{QStringLiteral("playerdata"),
                                                QStringLiteral("players/data")};
         for (const QString &relativeDirectory : relativeDirectories)
         {
             const QDir playerDataDirectory(QDir(worldFolder).filePath(relativeDirectory));
-            const QStringList files = playerDataDirectory.entryList(
-                {QStringLiteral("*.dat")}, QDir::Files | QDir::Readable);
+            const QStringList files = playerDataDirectory.entryList({QStringLiteral("*.dat")},
+                                                                    QDir::Files | QDir::Readable);
             for (const QString &file : files)
             {
                 const QFileInfo fileInfo(playerDataDirectory.filePath(file));
-                const QString uuid =
-                    fileInfo.completeBaseName().remove(QLatin1Char('-')).toLower();
+                const QString uuid = fileInfo.completeBaseName().remove(QLatin1Char('-')).toLower();
                 if (!QRegularExpression(QStringLiteral("^[0-9a-f]{32}$")).match(uuid).hasMatch())
                     continue;
 
@@ -710,11 +1138,11 @@ void ServerRunner::updatePlayersFromFiles()
     orderedUuids.sort();
     for (const QString &uuid : orderedUuids)
     {
-        updated.append(QVariantMap{{QStringLiteral("name"), names.value(uuid, uuid)},
+        updated.append(
+            QVariantMap{{QStringLiteral("name"), names.value(uuid, uuid)},
                                    {QStringLiteral("uuid"), uuid},
                                    {QStringLiteral("online"),
-                                    m_onlinePlayerNames.contains(
-                                        names.value(uuid, uuid).toCaseFolded())},
+                         m_onlinePlayerNames.contains(names.value(uuid, uuid).toCaseFolded())},
                                    {QStringLiteral("inventory"), inventories.value(uuid)}});
     }
 
@@ -754,6 +1182,54 @@ void ServerRunner::setPlayersOffline()
 
 void ServerRunner::processFinished(int exitCode, QProcess::ExitStatus status)
 {
+    if (m_processPurpose == ProcessPurpose::Installer)
+    {
+        m_processPurpose = ProcessPurpose::None;
+        if (status != QProcess::NormalExit || exitCode != 0)
+        {
+            appendConsole(
+                QStringLiteral("\nServer installer failed (exit code %1)\n").arg(exitCode));
+            setPlayersOffline();
+            emit runningChanged();
+            m_usageTimer.stop();
+            m_cpuUsage = 0.0;
+            m_memoryUsageKb = 0;
+            emit usageChanged();
+            return;
+        }
+
+        ServerMetadata metadata = readServerMetadata(m_serverFolder);
+        if (!metadata.error.isEmpty())
+        {
+            appendConsole(QStringLiteral("Error: %1\n").arg(metadata.error));
+            return;
+        }
+
+        metadata.installed = true;
+        metadata.installedAt = QDateTime::currentDateTime().toString(Qt::ISODate);
+        if (metadata.type.compare(QStringLiteral("forge"), Qt::CaseInsensitive) == 0)
+        {
+#ifdef Q_OS_WIN
+            const QString argumentsFile = QStringLiteral("win_args.txt");
+#else
+            const QString argumentsFile = QStringLiteral("unix_args.txt");
+#endif
+            metadata.argsFile =
+                QStringLiteral("libraries/net/minecraftforge/forge/%1-%2/%3")
+                    .arg(metadata.minecraftVersion, metadata.loaderVersion, argumentsFile);
+        }
+        if (!writeServerMetadata(m_serverFolder, metadata))
+        {
+            appendConsole("Error: could not update grassy-meta.lua after installation\n");
+            emit runningChanged();
+            return;
+        }
+
+        launchServerProcess(metadata);
+        return;
+    }
+
+    m_processPurpose = ProcessPurpose::None;
     const QString reason =
         status == QProcess::CrashExit ? QStringLiteral("crashed") : QStringLiteral("stopped");
     appendConsole(QString("\nServer %1 (exit code %2)\n").arg(reason).arg(exitCode));
@@ -767,9 +1243,83 @@ void ServerRunner::processFinished(int exitCode, QProcess::ExitStatus status)
 
 void ServerRunner::processError(QProcess::ProcessError error)
 {
-    Q_UNUSED(error);
     appendConsole("\nProcess error: " + m_process->errorString() + "\n");
+    if (error == QProcess::FailedToStart)
+    {
+        m_processPurpose = ProcessPurpose::None;
+        setPlayersOffline();
+        m_usageTimer.stop();
+    }
     emit runningChanged();
+}
+
+void ServerRunner::updateNetworkUsage(
+    const QHash<QString, QPair<quint64, quint64>> &counters, bool available)
+{
+    if (!available)
+    {
+        const bool changed = m_networkUsageAvailable || m_downloadSpeedBytesPerSec != 0 ||
+                             m_uploadSpeedBytesPerSec != 0;
+        m_networkUsageAvailable = false;
+        m_downloadSpeedBytesPerSec = 0;
+        m_uploadSpeedBytesPerSec = 0;
+        m_previousNetworkCounters.clear();
+        m_networkSampleTimer.invalidate();
+        if (changed)
+            emit networkUsageChanged();
+        return;
+    }
+
+    if (!m_networkSampleTimer.isValid())
+    {
+        m_previousNetworkCounters = counters;
+        m_networkSampleTimer.start();
+        const bool changed = !m_networkUsageAvailable || m_downloadSpeedBytesPerSec != 0 ||
+                             m_uploadSpeedBytesPerSec != 0;
+        m_networkUsageAvailable = true;
+        m_downloadSpeedBytesPerSec = 0;
+        m_uploadSpeedBytesPerSec = 0;
+        if (changed)
+            emit networkUsageChanged();
+        return;
+    }
+
+    const qint64 elapsedMs = m_networkSampleTimer.restart();
+    if (elapsedMs <= 0)
+        return;
+
+    quint64 receivedDelta = 0;
+    quint64 sentDelta = 0;
+    for (auto current = counters.cbegin(); current != counters.cend(); ++current)
+    {
+        const auto previous = m_previousNetworkCounters.constFind(current.key());
+        if (previous == m_previousNetworkCounters.cend())
+        {
+            receivedDelta += current.value().first;
+            sentDelta += current.value().second;
+            continue;
+        }
+        if (current.value().first >= previous.value().first)
+            receivedDelta += current.value().first - previous.value().first;
+        else
+            receivedDelta += current.value().first;
+        if (current.value().second >= previous.value().second)
+            sentDelta += current.value().second - previous.value().second;
+        else
+            sentDelta += current.value().second;
+    }
+    m_previousNetworkCounters = counters;
+
+    const qint64 downloadSpeed = static_cast<qint64>((receivedDelta * 1000) / elapsedMs);
+    const qint64 uploadSpeed = static_cast<qint64>((sentDelta * 1000) / elapsedMs);
+    if (!m_networkUsageAvailable || downloadSpeed != m_downloadSpeedBytesPerSec ||
+        uploadSpeed != m_uploadSpeedBytesPerSec)
+    {
+        m_networkUsageAvailable = true;
+        m_downloadSpeedBytesPerSec = downloadSpeed;
+        m_uploadSpeedBytesPerSec = uploadSpeed;
+        emit networkUsageChanged();
+    }
 }
 
 void ServerRunner::updateUsage()
@@ -813,6 +1363,7 @@ void ServerRunner::updateUsage()
 
     quint64 processTicks = 0;
     qint64 memoryUsageKb = 0;
+    QSet<qint64> serverProcessIds{launcherPid};
     struct ProcessInfo
     {
         qint64 pid;
@@ -916,8 +1467,15 @@ void ServerRunner::updateUsage()
         {
             processTicks += process.ticks;
             memoryUsageKb += process.memoryKb;
+            serverProcessIds.insert(process.pid);
         }
     }
+
+    TcpCounters tcpCounters;
+    const bool tcpCountersAvailable =
+        m_processPurpose == ProcessPurpose::Server &&
+        readServerTcpCounters(serverProcessIds, tcpCounters);
+    updateNetworkUsage(tcpCounters, tcpCountersAvailable);
 
     if (systemOk && m_previousSystemTicks > 0 && systemTicks > m_previousSystemTicks)
     {
@@ -974,12 +1532,18 @@ void ServerRunner::updateUsage()
         }
     }
 
+    TcpCounters tcpCounters;
+    const bool tcpCountersAvailable =
+        m_processPurpose == ProcessPurpose::Server &&
+        readServerTcpCounters(serverPids, tcpCounters);
+    updateNetworkUsage(tcpCounters, tcpCountersAvailable);
+
     quint64 processTicks = 0;
     qint64 memoryUsageKb = 0;
     for (const DWORD pid : serverPids)
     {
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
-                                     FALSE, pid);
+        HANDLE process =
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pid);
         if (!process)
             continue;
 

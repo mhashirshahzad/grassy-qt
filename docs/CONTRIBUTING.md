@@ -12,6 +12,7 @@ Ensure you have the following installed on your system:
 - **C++ Compiler**: Supporting C++20 (GCC 11+, Clang 13+)
 - **Qt 6**: `QtNetwork`, `QtQuickControls2`, `QtWidgets` (development packages)
 - **Xmake**: Build system (`curl -fsSL https://xmake.io/shget.text | bash`)
+- **Lua**: PUC Lua 5.4.8 is vendored under `third_party/` and compiled into Grassy. Grassy uses that bundled runtime for server launches; a system `lua` interpreter is only needed to launch `grassy-meta.lua` directly from a terminal.
 - **Java**: JRE/JDK 17+ or 21+ for running Minecraft servers
 
 ### Building & Running

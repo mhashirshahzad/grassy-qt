@@ -23,7 +23,7 @@ Button {
 
     contentItem: Text {
         text: control.text
-        color: control.enabled ? control.buttonTextColor : Theme.disabledText
+        color: control.enabled ? control.buttonTextColor : Theme.subtext
         font.family: Theme.fontFamily
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter

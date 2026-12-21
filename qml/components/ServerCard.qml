@@ -47,6 +47,7 @@ Rectangle {
 
             Label {
                 text: card.serverName
+                color: Theme.text
                 font.pixelSize: 18
                 Layout.fillWidth: true
             }
