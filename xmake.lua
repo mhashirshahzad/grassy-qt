@@ -8,11 +8,12 @@ set_defaultmode("debug")
 set_languages("c++20")
 
 local mingw_qt = "/opt/mingw/qt-sdk/6.11.2/mingw_64"
+local linux_qt = "/usr/lib/qt6"
 local mingw_runtime = "/usr/x86_64-w64-mingw32/bin"
 local is_mingw = is_plat("mingw")
 
 if is_plat("linux") then
-    set_config("qt", "/usr/lib/qt6")
+    set_config("qt", linux_qt)
 elseif is_plat("mingw") then
     set_toolchains("mingw")
     add_syslinks("psapi", "iphlpapi")
@@ -37,7 +38,6 @@ end
 
 target("grassy")
     grassy_common()
-    add_rules("grassy.mingw_run")
     add_ldflags("-mconsole", { mode = "debug" })
     before_build(function(target)
         os.execv("xmake", {"lua", "scripts/generate_qml_qrc.lua"})
@@ -46,26 +46,43 @@ target("grassy")
         end
     end)
 
+local function build_linux(mode, execv)
+    local configure = {
+        "f", "-v", "-c", "-p", "linux", "-m", mode,
+        "--qt=" .. linux_qt,
+        "-a", "x86_64",
+    }
+    local status = execv("xmake", configure)
+    if status ~= 0 then
+        raise("Linux configuration failed")
+    end
+
+    status = execv("xmake", {"build", "-v", "grassy"})
+    if status ~= 0 then
+        raise("Linux build failed")
+    end
+
+    if mode == "release" then
+        local build_dir = path.join("build", "linux", "x86_64", mode)
+        status = execv("bash", {
+            path.absolute("scripts/package_linux.sh"),
+            path.absolute(build_dir),
+            path.absolute(path.join(build_dir, "grassy")),
+            linux_qt,
+        })
+        if status ~= 0 then
+            raise("AppImage packaging failed")
+        end
+    end
+end
+
 task("linux")
     set_menu({
         usage = "xmake linux",
-        description = "Configure and build the native Linux target",
+        description = "Build Linux; release mode also creates an AppImage",
     })
     on_run(function()
-        local configure = {
-            "f", "-v", "-c", "-p", "linux",
-            "--qt=/usr/lib/qt6",
-            "-a", "x86_64",
-        }
-        local status = os.execv("xmake", configure)
-        if status ~= 0 then
-            raise("Linux configuration failed")
-        end
-
-        status = os.execv("xmake", {"build", "-v", "grassy"})
-        if status ~= 0 then
-            raise("Linux build failed")
-        end
+        build_linux(get_config("mode") or "debug", os.execv)
     end)
 
 task("mingw")
@@ -125,34 +142,8 @@ task("mingw")
 task("appimage")
     set_menu({
         usage = "xmake appimage",
-        description = "Make a re-usable AppImage",
+        description = "Build a self-contained x86_64 AppImage",
     })
-    -- re-compile with release
     on_run(function()
-        local configure = {
-            "f", "-v","-m", "release", "-c", "-p", "linux",
-            "--qt=/usr/lib/qt6",
-            "-a", "x86_64",
-        }
-        local status = os.execv("xmake", configure)
-        if status ~= 0 then
-            raise("Linux configuration failed")
-        end
-
-        status = os.execv("xmake", {"build", "-v", "grassy"})
-        if status ~= 0 then
-            raise("Linux build failed")
-        end
+        build_linux("release", os.execv)
     end)
-    
-    local app_dir = path.join("build", "linux", "x86_64", "release", "grassy.AppDir")
-    local app_run = path.join(app_dir, "AppRun")
-    local desktop_file = path.join(app_dir, "grassy.desktop")
-    local icon = path.join(app_dir, "grassy.png")
-
-    os.remove(app_dir)
-    os.mkdir(app_dir)
-
-    os.copy("scripts/grassy/grassy.desktop", desktop_file)
-    os.copy("scripts/grassy/logo.png", icon)
-    os.copy("scripts/grassy/AppRun", app_run)

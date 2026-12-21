@@ -2,7 +2,7 @@
 Name=Grassy
 Comment=Run mc servers
 Exec=grassy
-Icon=grassy.png
+Icon=grassy
 Terminal=false
 Type=Application
 Categories=Game;
