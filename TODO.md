@@ -2,7 +2,7 @@
 
 ## Server settings popup
 
-hide public ip in ServerWindow
+hide public ip in ServerWindow (what is ipvify urlreq????)
 check if ups and downs are correct (upload speed)
 deleting 'world/session.lock' (take the name from serverproperties) if its corrupted
 

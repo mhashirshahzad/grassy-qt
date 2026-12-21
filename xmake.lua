@@ -40,8 +40,19 @@ target("grassy")
     grassy_common()
     add_ldflags("-mconsole", { mode = "debug" })
     before_build(function(target)
+        if is_mingw then
+            local qt_root = get_config("qt") or ""
+            local windows_qt_header = path.join(
+                qt_root, "include", "QtGui", "qwindowdefs_win.h"
+            )
+            if not os.isfile(windows_qt_header) then
+                raise("Invalid MinGW Qt SDK. Configure with --qt=" .. mingw_qt)
+            end
+        end
+
         os.execv("xmake", {"lua", "scripts/generate_qml_qrc.lua"})
         if is_mingw then
+            target:data_set("qt.moc", path.absolute("scripts/moc-mingw.sh"))
             target:data_set("qt.rcc", path.absolute("scripts/rcc-no-compress.sh"))
         end
     end)

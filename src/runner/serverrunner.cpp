@@ -1,3 +1,14 @@
+#if defined(_WIN32)
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#ifndef NTDDI_VERSION
+#define NTDDI_VERSION 0x06000000
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
+
 #include "serverrunner.hpp"
 #include "playerdata.hpp"
 #include "../core/serverconfig.hpp"
@@ -39,9 +50,6 @@
 #include <netinet/in.h>
 #include <sys/time.h>
 #elif defined(Q_OS_WIN)
-#ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0600
-#endif
 #include <windows.h>
 #include <iphlpapi.h>
 #include <psapi.h>
@@ -449,13 +457,13 @@ bool readServerTcpCounters(const QSet<DWORD> &processIds, TcpCounters &counters)
                 continue;
 
             MIB_TCP6ROW row{};
-            std::memcpy(row.ucLocalAddr, connection.ucLocalAddr, sizeof(row.ucLocalAddr));
+            std::memcpy(&row.LocalAddr, connection.ucLocalAddr, sizeof(row.LocalAddr));
             row.dwLocalScopeId = connection.dwLocalScopeId;
             row.dwLocalPort = connection.dwLocalPort;
-            std::memcpy(row.ucRemoteAddr, connection.ucRemoteAddr, sizeof(row.ucRemoteAddr));
+            std::memcpy(&row.RemoteAddr, connection.ucRemoteAddr, sizeof(row.RemoteAddr));
             row.dwRemoteScopeId = connection.dwRemoteScopeId;
             row.dwRemotePort = connection.dwRemotePort;
-            row.dwState = connection.dwState;
+            row.State = static_cast<MIB_TCP_STATE>(connection.dwState);
             const QString key = QStringLiteral("6:%1:%2:%3:%4:%5:%6")
                                     .arg(connection.dwOwningPid)
                                     .arg(QString::fromLatin1(QByteArray(

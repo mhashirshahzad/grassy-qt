@@ -1,2 +1,3 @@
 #!/bin/sh
-exec /usr/lib/qt6/rcc --no-compress "$@"
+export WINEDEBUG=-all
+exec wine /opt/mingw/qt-sdk/6.11.2/mingw_64/bin/rcc.exe --no-compress "$@"

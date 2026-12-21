@@ -2,8 +2,8 @@
 Grassy - is just a minecraft server runner for the everyday person.
 
 ###### Downloading
-Go to the releases page and download it
-https://github.com/mhashirshahzad/grassy-qt/releases
+Go to the releases page and download for your OS:
+https://github.com/mhashirshahzad/grassy-qt/releases/latest
 
 ###### Requirements
 - Qt6
@@ -62,16 +62,28 @@ xmake f -m debug
 ```
 
 ## Windows build
-Still have to  figure it out, right now we are using mingw which is not the best idea.
+Use the `mingw` task to cross-compile and stage the executable with its Qt and
+MinGW runtime files:
 
 ```sh
-xmake f -p mingw  \
-        --qt=/opt/mingw/qt-sdk/ \
-        --qt_host=/usr/lib/qt6 \
-        -a x86_64
+xmake mingw
 ```
---qt is the qt to cross-compile to (windows)
---qt_host is the linux  one
+
+The task uses the Qt target SDK at
+`/opt/mingw/qt-sdk/6.11.2/mingw_64` and the host Qt tools at
+`/usr/lib/qt6`. Wine is used to run the matching Qt 6.11.2 MOC/RCC tools from
+the target SDK. The staged application is written to
+`build/mingw/x86_64/<mode>/dist`.
+
+For manual configuration, pass the target SDK directory itself, not its parent:
+
+```sh
+xmake f -p mingw \
+    --qt=/opt/mingw/qt-sdk/6.11.2/mingw_64 \
+    --qt_host=/usr/lib/qt6 \
+    -a x86_64
+xmake build
+```
 
 ## Shell integration
 Xmake includes dynamic completion for tasks, options, targets, and project
