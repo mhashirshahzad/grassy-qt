@@ -18,24 +18,6 @@ elseif is_plat("mingw") then
     add_syslinks("psapi", "iphlpapi")
 end
 
-rule("grassy.mingw_run")
-    if is_mingw then
-        on_run(function (target)
-            local target_file = target:targetfile()
-            local dist_file = path.join(
-                path.directory(path.directory(path.directory(target_file))),
-                "dist",
-                path.filename(target_file)
-            )
-            if os.isfile(dist_file) then
-                target_file = dist_file
-            end
-            os.execv("wine", {path.absolute(target_file)}, {
-                curdir = path.directory(target_file)
-            })
-        end)
-    end
-
 target("puclua")
     set_kind("static")
     add_files("third_party/lua-5.4.8/src/*.c|lua.c|luac.c|onelua.c")
@@ -140,11 +122,37 @@ task("mingw")
         copy_files(path.join(mingw_qt, "plugins"), "**", path.join(dist_dir, "plugins"))
     end)
 
-task("live-reload")
+task("appimage")
     set_menu({
-        usage = "xmake live-reload",
-        description = "Rebuild and restart when project files change",
+        usage = "xmake appimage",
+        description = "Make a re-usable AppImage",
     })
+    -- re-compile with release
     on_run(function()
-        os.exec("xmake watch --run")
+        local configure = {
+            "f", "-v","-m", "release", "-c", "-p", "linux",
+            "--qt=/usr/lib/qt6",
+            "-a", "x86_64",
+        }
+        local status = os.execv("xmake", configure)
+        if status ~= 0 then
+            raise("Linux configuration failed")
+        end
+
+        status = os.execv("xmake", {"build", "-v", "grassy"})
+        if status ~= 0 then
+            raise("Linux build failed")
+        end
     end)
+    
+    local app_dir = path.join("build", "linux", "x86_64", "release", "grassy.AppDir")
+    local app_run = path.join(app_dir, "AppRun")
+    local desktop_file = path.join(app_dir, "grassy.desktop")
+    local icon = path.join(app_dir, "grassy.png")
+
+    os.remove(app_dir)
+    os.mkdir(app_dir)
+
+    os.copy("scripts/grassy/grassy.desktop", desktop_file)
+    os.copy("scripts/grassy/logo.png", icon)
+    os.copy("scripts/grassy/AppRun", app_run)

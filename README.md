@@ -18,8 +18,8 @@ Notes to use this repository
 To compile you will need:
 - cpp compiler (g++, clang++, mingw)
 - xmake 
-- qt dev stuff 
-- Qt libraries (.so and .dll)
+- Qt6 dev stuff 
+- Qt6 libraries (.so and .dll)
 
 ## Project layout
 
