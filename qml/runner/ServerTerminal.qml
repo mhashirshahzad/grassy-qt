@@ -13,6 +13,8 @@ FocusScope {
     property var searchMatches: []
     property string renderedHtml: ""
     property bool updatingSearch: false
+    property int completionIndex: -1
+    property string requestedCompletionText: ""
 
     function updateSearch() {
         var html = root.runner ? root.runner.consoleHtml : "error: runner is null";
@@ -105,6 +107,26 @@ FocusScope {
         commandInput.forceActiveFocus();
     }
 
+    function requestCommandCompletions() {
+        if (root.runner && root.runner.running && root.runner.completionBridgeReady) {
+            root.requestedCompletionText = commandInput.text.slice(0, commandInput.cursorPosition);
+            root.runner.requestCommandCompletions(root.requestedCompletionText);
+        }
+    }
+
+    function applyCommandCompletion(suggestion) {
+        var line = commandInput.text;
+        var cursor = commandInput.cursorPosition;
+        var beforeCursor = line.slice(0, cursor);
+        var tokenStart = Math.max(beforeCursor.lastIndexOf(" "), beforeCursor.lastIndexOf("\t")) + 1;
+        var replacement = String(suggestion);
+        commandInput.text = beforeCursor.slice(0, tokenStart) + replacement + line.slice(cursor);
+        commandInput.cursorPosition = tokenStart + replacement.length;
+        root.completionIndex = -1;
+        completionPopup.close();
+        commandInput.forceActiveFocus();
+    }
+
     function scrollToMatch(position) {
         var matchRect = outputText.positionToRectangle(position);
         var topInset = 12;
@@ -159,6 +181,29 @@ FocusScope {
         function onConsoleHtmlChanged() {
             root.updateSearch();
         }
+        function onCommandCompletionsChanged() {
+            root.completionIndex = -1;
+            if (root.runner && root.runner.completionBridgeReady &&
+                    root.runner.commandCompletions.length > 0 && commandInput.activeFocus &&
+                    root.requestedCompletionText ===
+                    commandInput.text.slice(0, commandInput.cursorPosition))
+                completionPopup.open();
+            else
+                completionPopup.close();
+        }
+        function onCompletionBridgeReadyChanged() {
+            if (root.runner && root.runner.completionBridgeReady && commandInput.text.length > 0)
+                completionDebounce.restart();
+            else
+                completionPopup.close();
+        }
+    }
+
+    Timer {
+        id: completionDebounce
+        interval: 140
+        repeat: false
+        onTriggered: root.requestCommandCompletions()
     }
 
     Rectangle {
@@ -234,6 +279,39 @@ FocusScope {
 
         }
 
+        Popup {
+            id: completionPopup
+
+            parent: terminalFrame
+            x: commandInput.mapToItem(terminalFrame, 0, 0).x
+            y: commandBar.y - height - 4
+            width: commandInput.width
+            height: Math.min(completionList.contentHeight + 8, 200)
+            padding: 4
+            closePolicy: Popup.CloseOnPressOutside | Popup.CloseOnEscape
+            background: Rectangle {
+                color: Theme.surface
+                border.color: Theme.border
+                border.width: 1
+            }
+
+            contentItem: ListView {
+                id: completionList
+                clip: true
+                model: root.runner ? root.runner.commandCompletions : []
+                currentIndex: root.completionIndex
+
+                delegate: ItemDelegate {
+                    required property string modelData
+                    width: completionList.width
+                    height: 30
+                    text: modelData
+                    highlighted: index === root.completionIndex
+                    onClicked: root.applyCommandCompletion(modelData)
+                }
+            }
+        }
+
         RowLayout {
             id: commandBar
 
@@ -255,13 +333,71 @@ FocusScope {
                 selectedTextColor: Theme.textBright
                 leftPadding: 12
                 rightPadding: 12
+                onTextEdited: {
+                    root.requestedCompletionText = "";
+                    root.completionIndex = -1;
+                    completionPopup.close();
+                    if (root.runner && root.runner.completionBridgeReady && text.length > 0)
+                        completionDebounce.restart();
+                }
+                onCursorPositionChanged: {
+                    if (activeFocus && text.length > 0 && root.runner &&
+                            root.runner.completionBridgeReady) {
+                        root.requestedCompletionText = "";
+                        root.completionIndex = -1;
+                        completionPopup.close();
+                        completionDebounce.restart();
+                    }
+                }
+                onActiveFocusChanged: {
+                    if (!activeFocus)
+                        completionPopup.close();
+                }
                 onAccepted: {
+                    completionDebounce.stop();
+                    root.requestedCompletionText = "";
+                    root.completionIndex = -1;
+                    completionPopup.close();
                     if (root.runner)
                         root.runner.sendCommand(text);
-
                     text = "";
                 }
+                Keys.priority: Keys.BeforeItem
                 Keys.onPressed: function(event) {
+                    if (root.runner && root.runner.completionBridgeReady) {
+                        var completions = root.runner.commandCompletions;
+                        if (event.key === Qt.Key_Tab) {
+                            completionDebounce.stop();
+                            if (completionPopup.visible && completions.length > 0) {
+                                var selected = root.completionIndex >= 0
+                                    ? root.completionIndex : 0;
+                                root.applyCommandCompletion(completions[selected]);
+                            } else {
+                                root.requestCommandCompletions();
+                            }
+                            event.accepted = true;
+                            return;
+                        }
+                        if (completionPopup.visible &&
+                                (event.key === Qt.Key_Down || event.key === Qt.Key_Up)) {
+                            var count = completions.length;
+                            if (count > 0) {
+                                if (event.key === Qt.Key_Down)
+                                    root.completionIndex = (root.completionIndex + 1) % count;
+                                else
+                                    root.completionIndex = (root.completionIndex <= 0)
+                                        ? count - 1 : root.completionIndex - 1;
+                            }
+                            event.accepted = true;
+                            return;
+                        }
+                        if (event.key === Qt.Key_Escape && completionPopup.visible) {
+                            completionPopup.close();
+                            root.completionIndex = -1;
+                            event.accepted = true;
+                            return;
+                        }
+                    }
                     if (event.key === Qt.Key_C && (event.modifiers & Qt.ControlModifier)) {
                         if (root.runner)
                             root.runner.interrupt();

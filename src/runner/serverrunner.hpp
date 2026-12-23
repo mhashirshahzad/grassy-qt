@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QProcess>
 #include <QSet>
+#include <QStringList>
 #include <QTimer>
 #include <QElapsedTimer>
 #include <QHash>
@@ -24,6 +25,10 @@ class ServerRunner : public QObject
     Q_PROPERTY(
         QVariantMap themePalette READ themePalette WRITE setThemePalette NOTIFY themePaletteChanged)
     Q_PROPERTY(bool running READ running NOTIFY runningChanged)
+    Q_PROPERTY(bool completionBridgeReady READ completionBridgeReady
+                   NOTIFY completionBridgeReadyChanged)
+    Q_PROPERTY(QStringList commandCompletions READ commandCompletions
+                   NOTIFY commandCompletionsChanged)
     Q_PROPERTY(double cpuUsage READ cpuUsage NOTIFY usageChanged)
     Q_PROPERTY(qint64 memoryUsageKb READ memoryUsageKb NOTIFY usageChanged)
     Q_PROPERTY(qint64 memoryLimitKb READ memoryLimitKb NOTIFY limitsChanged)
@@ -46,6 +51,8 @@ class ServerRunner : public QObject
     QString consoleHtml() const;
     QVariantMap themePalette() const;
     bool running() const;
+    bool completionBridgeReady() const;
+    QStringList commandCompletions() const;
     double cpuUsage() const;
     qint64 memoryUsageKb() const;
     qint64 memoryLimitKb() const;
@@ -62,6 +69,8 @@ class ServerRunner : public QObject
     Q_INVOKABLE void forceShutdown();
     Q_INVOKABLE void interrupt();
     Q_INVOKABLE void sendCommand(const QString &command);
+    Q_INVOKABLE void requestCommandCompletions(const QString &commandLine);
+    Q_INVOKABLE bool installPaperCompletionBridge();
     Q_INVOKABLE void refreshPlayers();
     Q_INVOKABLE QString address() const;
 
@@ -71,6 +80,9 @@ class ServerRunner : public QObject
     void consoleTextChanged();
     void consoleHtmlChanged();
     void runningChanged();
+    void completionBridgeReadyChanged();
+    void commandCompletionsChanged();
+    void paperCompletionBridgeInstallRequired();
     void usageChanged();
     void limitsChanged();
     void networkUsageChanged();
@@ -100,6 +112,9 @@ class ServerRunner : public QObject
     void launchServerProcess(const ServerMetadata &metadata);
     void updatePort();
     void appendConsole(const QString &text);
+    bool consumeCompletionBridgeLine(const QString &line);
+    QString filterCompletionBridgeOutput(const QString &text);
+    QString paperBridgePath() const;
     void appendConsoleHtml(const QString &text);
     void updatePlayersFromFiles();
     void updatePlayersFromListOutput(const QString &text);
@@ -114,6 +129,8 @@ class ServerRunner : public QObject
     QString m_sessionHeader;
     QVariantMap m_themePalette;
     QString m_playerOutputBuffer;
+    QString m_completionOutputBuffer;
+    QStringList m_commandCompletions;
     QSet<QString> m_onlinePlayerNames;
 
     QProcess *m_process = nullptr;
@@ -127,6 +144,10 @@ class ServerRunner : public QObject
     bool m_networkUsageAvailable = false;
     QHash<QString, QPair<quint64, quint64>> m_previousNetworkCounters;
     QElapsedTimer m_networkSampleTimer;
+    bool m_completionBridgeReady = false;
+    bool m_paperBridgeInstallPrompted = false;
+    quint64 m_nextCompletionRequest = 0;
+    quint64 m_activeCompletionRequest = 0;
     int m_port = 0;
     QVariantList m_players;
     quint64 m_previousProcessTicks = 0;

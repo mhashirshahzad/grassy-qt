@@ -19,6 +19,7 @@
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -552,6 +553,10 @@ void ServerRunner::setThemePalette(const QVariantMap &themePalette)
 
 bool ServerRunner::running() const { return m_process->state() != QProcess::NotRunning; }
 
+bool ServerRunner::completionBridgeReady() const { return m_completionBridgeReady; }
+
+QStringList ServerRunner::commandCompletions() const { return m_commandCompletions; }
+
 double ServerRunner::cpuUsage() const { return m_cpuUsage; }
 
 qint64 ServerRunner::memoryUsageKb() const { return m_memoryUsageKb; }
@@ -754,6 +759,16 @@ void ServerRunner::start()
     m_sessionHeader.clear();
     m_consoleText.clear();
     m_consoleHtml.clear();
+    m_completionOutputBuffer.clear();
+    m_commandCompletions.clear();
+    m_activeCompletionRequest = 0;
+    m_paperBridgeInstallPrompted = false;
+    if (m_completionBridgeReady)
+    {
+        m_completionBridgeReady = false;
+        emit completionBridgeReadyChanged();
+    }
+    emit commandCompletionsChanged();
     m_players.clear();
     m_playerOutputBuffer.clear();
     m_onlinePlayerNames.clear();
@@ -939,6 +954,71 @@ void ServerRunner::sendCommand(const QString &command)
     m_process->write(command.toUtf8() + '\n');
 }
 
+void ServerRunner::requestCommandCompletions(const QString &commandLine)
+{
+    m_commandCompletions.clear();
+    emit commandCompletionsChanged();
+    if (!running() || !m_completionBridgeReady)
+        return;
+
+    const quint64 requestId = ++m_nextCompletionRequest;
+    m_activeCompletionRequest = requestId;
+    const QByteArray encoded = commandLine.isEmpty()
+                                   ? QByteArrayLiteral("~")
+                                   : commandLine.toUtf8().toBase64(
+                                         QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+    sendCommand(QStringLiteral("grassy-complete %1 %2")
+                    .arg(requestId)
+                    .arg(QString::fromLatin1(encoded)));
+}
+
+QString ServerRunner::paperBridgePath() const
+{
+    return QDir(m_serverFolder).filePath(QStringLiteral("plugins/GrassyCompletionBridge.jar"));
+}
+
+bool ServerRunner::installPaperCompletionBridge()
+{
+    if (m_serverFolder.isEmpty())
+    {
+        appendConsole("Error: no server folder configured for the Paper completion bridge.\n");
+        return false;
+    }
+
+    const QString destination = paperBridgePath();
+    if (QFileInfo::exists(destination))
+    {
+        appendConsole("Grassy Paper completion bridge is already installed.\n");
+        return true;
+    }
+
+    const QString pluginDirectory = QFileInfo(destination).absolutePath();
+    if (!QDir().mkpath(pluginDirectory))
+    {
+        appendConsole("Error: could not create the Paper plugins directory.\n");
+        return false;
+    }
+
+    QFile bundledBridge(QStringLiteral(":/bridges/paper/grassy-completion-bridge.jar"));
+    if (!bundledBridge.open(QIODevice::ReadOnly))
+    {
+        appendConsole("Error: bundled Paper completion bridge is missing.\n");
+        return false;
+    }
+
+    const QByteArray bridgeContents = bundledBridge.readAll();
+    QSaveFile installedBridge(destination);
+    if (!installedBridge.open(QIODevice::WriteOnly) ||
+        installedBridge.write(bridgeContents) != bridgeContents.size() || !installedBridge.commit())
+    {
+        appendConsole("Error: could not install the Paper completion bridge.\n");
+        return false;
+    }
+
+    appendConsole("Installed the Paper completion bridge. Restart the server to load it.\n");
+    return true;
+}
+
 void ServerRunner::refreshPlayers()
 {
     updatePlayersFromFiles();
@@ -951,7 +1031,8 @@ void ServerRunner::refreshPlayers()
 
 void ServerRunner::readOutput()
 {
-    const QString text = QString::fromUtf8(m_process->readAll());
+    const QString received = QString::fromUtf8(m_process->readAll());
+    const QString text = filterCompletionBridgeOutput(received);
     if (text.isEmpty())
         return;
 
@@ -1015,6 +1096,82 @@ void ServerRunner::updatePlayersFromListOutput(const QString &text)
         updatePlayersFromFiles();
         sendCommand(QStringLiteral("list"));
     }
+}
+
+bool ServerRunner::consumeCompletionBridgeLine(const QString &line)
+{
+    if (line.contains(QStringLiteral("GRASSY_COMPLETION_BRIDGE_READY")))
+    {
+        if (!m_completionBridgeReady)
+        {
+            m_completionBridgeReady = true;
+            emit completionBridgeReadyChanged();
+        }
+        return true;
+    }
+
+    if (!m_paperBridgeInstallPrompted &&
+        line.contains(QStringLiteral("Paper version"), Qt::CaseInsensitive) &&
+        !QFileInfo::exists(paperBridgePath()))
+    {
+        m_paperBridgeInstallPrompted = true;
+        emit paperCompletionBridgeInstallRequired();
+    }
+
+    static const QRegularExpression response(
+        QStringLiteral(R"(GRASSY_COMPLETION:([0-9]+):([A-Za-z0-9,_-]*))"));
+    const auto match = response.match(line);
+    if (!match.hasMatch())
+        return false;
+
+    bool requestIdValid = false;
+    const quint64 requestId = match.captured(1).toULongLong(&requestIdValid);
+    if (!requestIdValid || requestId != m_activeCompletionRequest)
+        return true;
+
+    QStringList suggestions;
+    const QString payload = match.captured(2);
+    if (!payload.isEmpty())
+    {
+        for (const QString &encoded : payload.split(QLatin1Char(','), Qt::SkipEmptyParts))
+        {
+            const QByteArray decoded = QByteArray::fromBase64(
+                encoded.toLatin1(), QByteArray::Base64UrlEncoding);
+            const QString suggestion = QString::fromUtf8(decoded);
+            if (!suggestion.isEmpty())
+                suggestions.append(suggestion);
+        }
+    }
+
+    if (m_commandCompletions != suggestions)
+    {
+        m_commandCompletions = suggestions;
+        emit commandCompletionsChanged();
+    }
+    return true;
+}
+
+QString ServerRunner::filterCompletionBridgeOutput(const QString &text)
+{
+    m_completionOutputBuffer += text;
+    QString visibleOutput;
+    qsizetype newline = -1;
+    while ((newline = m_completionOutputBuffer.indexOf(QLatin1Char('\n'))) >= 0)
+    {
+        const QString line = m_completionOutputBuffer.left(newline);
+        m_completionOutputBuffer.remove(0, newline + 1);
+        if (!consumeCompletionBridgeLine(line))
+            visibleOutput += line + QLatin1Char('\n');
+    }
+
+    constexpr qsizetype maxPendingOutput = 64 * 1024;
+    if (m_completionOutputBuffer.size() > maxPendingOutput)
+    {
+        const qsizetype flushSize = m_completionOutputBuffer.size() - 4096;
+        visibleOutput += m_completionOutputBuffer.left(flushSize);
+        m_completionOutputBuffer.remove(0, flushSize);
+    }
+    return visibleOutput;
 }
 
 void ServerRunner::appendConsole(const QString &text)
@@ -1190,6 +1347,27 @@ void ServerRunner::setPlayersOffline()
 
 void ServerRunner::processFinished(int exitCode, QProcess::ExitStatus status)
 {
+    readOutput();
+    if (!m_completionOutputBuffer.isEmpty())
+    {
+        const QString trailingOutput = m_completionOutputBuffer;
+        m_completionOutputBuffer.clear();
+        if (!consumeCompletionBridgeLine(trailingOutput))
+        {
+            updatePlayersFromListOutput(trailingOutput);
+            appendConsole(trailingOutput);
+        }
+    }
+    if (m_completionBridgeReady)
+    {
+        m_completionBridgeReady = false;
+        emit completionBridgeReadyChanged();
+    }
+    if (!m_commandCompletions.isEmpty())
+    {
+        m_commandCompletions.clear();
+        emit commandCompletionsChanged();
+    }
     if (m_processPurpose == ProcessPurpose::Installer)
     {
         m_processPurpose = ProcessPurpose::None;
@@ -1254,6 +1432,17 @@ void ServerRunner::processError(QProcess::ProcessError error)
     appendConsole("\nProcess error: " + m_process->errorString() + "\n");
     if (error == QProcess::FailedToStart)
     {
+        m_completionOutputBuffer.clear();
+        if (m_completionBridgeReady)
+        {
+            m_completionBridgeReady = false;
+            emit completionBridgeReadyChanged();
+        }
+        if (!m_commandCompletions.isEmpty())
+        {
+            m_commandCompletions.clear();
+            emit commandCompletionsChanged();
+        }
         m_processPurpose = ProcessPurpose::None;
         setPlayersOffline();
         m_usageTimer.stop();
