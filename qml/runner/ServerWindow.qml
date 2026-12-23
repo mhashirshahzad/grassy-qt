@@ -90,21 +90,61 @@ Window {
         onTriggered: root.portCopied = false
     }
 
-    Dialog {
+    CustomPopup {
         id: paperBridgeDialog
 
-        title: "Enable Paper command completion?"
-        modal: true
-        standardButtons: Dialog.Yes | Dialog.No
-        onAccepted: {
-            if (root.runner)
-                root.runner.installPaperCompletionBridge();
-        }
+        width: Math.min(root.width - 32, 440)
+        height: paperBridgeContent.implicitHeight + topPadding + bottomPadding
+        showCloseButton: false
 
-        contentItem: Label {
-            text: "Paper supports live command and argument suggestions. Grassy can install its bridge into this server's plugins folder. It will be loaded after you restart the server."
-            wrapMode: Text.WordWrap
-            padding: 16
+        ColumnLayout {
+            id: paperBridgeContent
+
+            anchors.fill: parent
+            spacing: 12
+
+            Label {
+                Layout.fillWidth: true
+                text: "Enable Paper command completion?"
+                color: Theme.textBright
+                font.pixelSize: 20
+                font.bold: true
+                wrapMode: Text.WordWrap
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: "Paper supports live command and argument suggestions. Grassy can install its bridge into this server's plugins folder. It will be loaded after you restart the server."
+                color: Theme.subtext
+                wrapMode: Text.WordWrap
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Item {
+                    Layout.fillWidth: true
+                }
+
+                ThemedButton {
+                    text: "Not now"
+                    buttonColor: Theme.surface3
+                    buttonHoverColor: Theme.surface2
+                    buttonPressedColor: Theme.surface1
+                    buttonTextColor: Theme.text
+                    onClicked: paperBridgeDialog.close()
+                }
+
+                ThemedButton {
+                    text: "Install"
+                    onClicked: {
+                        paperBridgeDialog.close();
+                        if (root.runner)
+                            root.runner.installPaperCompletionBridge();
+                    }
+                }
+            }
         }
     }
 
