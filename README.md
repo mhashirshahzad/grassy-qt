@@ -5,7 +5,9 @@ Grassy - is just a minecraft server runner for the everyday person.
 Go to the releases page and download for your OS:
 https://github.com/mhashirshahzad/grassy-qt/releases/latest
 
-###### Requirements
+###### Requirements 
+> [!NOTE]
+> If you are using the AppImage or the static releases, they come bundled with the libraries (except java, since u need that for MC)
 - Qt6
 - opengl
 - libc++
@@ -20,6 +22,7 @@ To compile you will need:
 - xmake 
 - Qt6 dev stuff 
 - Qt6 libraries (.so and .dll)
+- Lua (for debugging, altough lua is embedded into it too)
 
 ## Project layout
 
