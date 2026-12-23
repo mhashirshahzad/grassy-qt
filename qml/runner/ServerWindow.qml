@@ -78,6 +78,9 @@ Window {
                 root.close();
             }
         }
+        function onPaperCompletionBridgeInstallRequired() {
+            paperBridgeDialog.open();
+        }
     }
 
     Timer {
@@ -85,6 +88,24 @@ Window {
 
         interval: 1500
         onTriggered: root.portCopied = false
+    }
+
+    Dialog {
+        id: paperBridgeDialog
+
+        title: "Enable Paper command completion?"
+        modal: true
+        standardButtons: Dialog.Yes | Dialog.No
+        onAccepted: {
+            if (root.runner)
+                root.runner.installPaperCompletionBridge();
+        }
+
+        contentItem: Label {
+            text: "Paper supports live command and argument suggestions. Grassy can install its bridge into this server's plugins folder. It will be loaded after you restart the server."
+            wrapMode: Text.WordWrap
+            padding: 16
+        }
     }
 
     ServerRunner {

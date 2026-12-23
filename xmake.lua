@@ -32,6 +32,7 @@ local function grassy_common()
     add_files("src/**.hpp")
     add_files("src/**.cpp")
     add_files("src/qml.qrc")
+    add_files("src/paper_bridge.qrc")
     add_defines("QT_QML_DEBUG", { mode = "debug" })
 
 end

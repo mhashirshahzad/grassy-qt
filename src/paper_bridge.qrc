@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/bridges/paper">
+        <file alias="grassy-completion-bridge.jar">../bridges/paper/grassy-completion-bridge.jar</file>
+    </qresource>
+</RCC>

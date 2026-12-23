@@ -1,0 +1,11 @@
+name: GrassyCompletionBridge
+version: 0.1.0
+main: dev.grassy.bridge.GrassyPaperBridge
+description: Exposes Paper's registered command completions to Grassy
+commands:
+  grassy-complete:
+    description: Internal Grassy completion endpoint
+    permission: grassy.completion.bridge
+permissions:
+  grassy.completion.bridge:
+    default: op
