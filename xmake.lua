@@ -8,33 +8,16 @@ set_defaultmode("debug")
 set_languages("c++20")
 
 local mingw_qt = "/opt/mingw/qt-sdk/6.11.2/mingw_64"
+local linux_qt = "/usr/lib/qt6"
 local mingw_runtime = "/usr/x86_64-w64-mingw32/bin"
 local is_mingw = is_plat("mingw")
 
 if is_plat("linux") then
-    set_config("qt", "/usr/lib/qt6")
+    set_config("qt", linux_qt)
 elseif is_plat("mingw") then
     set_toolchains("mingw")
     add_syslinks("psapi", "iphlpapi")
 end
-
-rule("grassy.mingw_run")
-    if is_mingw then
-        on_run(function (target)
-            local target_file = target:targetfile()
-            local dist_file = path.join(
-                path.directory(path.directory(path.directory(target_file))),
-                "dist",
-                path.filename(target_file)
-            )
-            if os.isfile(dist_file) then
-                target_file = dist_file
-            end
-            os.execv("wine", {path.absolute(target_file)}, {
-                curdir = path.directory(target_file)
-            })
-        end)
-    end
 
 target("puclua")
     set_kind("static")
@@ -55,35 +38,62 @@ end
 
 target("grassy")
     grassy_common()
-    add_rules("grassy.mingw_run")
     add_ldflags("-mconsole", { mode = "debug" })
     before_build(function(target)
+        if is_mingw then
+            local qt_root = get_config("qt") or ""
+            local windows_qt_header = path.join(
+                qt_root, "include", "QtGui", "qwindowdefs_win.h"
+            )
+            if not os.isfile(windows_qt_header) then
+                raise("Invalid MinGW Qt SDK. Configure with --qt=" .. mingw_qt)
+            end
+        end
+
         os.execv("xmake", {"lua", "scripts/generate_qml_qrc.lua"})
         if is_mingw then
+            target:data_set("qt.moc", path.absolute("scripts/moc-mingw.sh"))
             target:data_set("qt.rcc", path.absolute("scripts/rcc-no-compress.sh"))
         end
     end)
 
+local function build_linux(mode, execv)
+    local configure = {
+        "f", "-v", "-c", "-p", "linux", "-m", mode,
+        "--qt=" .. linux_qt,
+        "-a", "x86_64",
+    }
+    local status = execv("xmake", configure)
+    if status ~= 0 then
+        raise("Linux configuration failed")
+    end
+
+    status = execv("xmake", {"build", "-v", "grassy"})
+    if status ~= 0 then
+        raise("Linux build failed")
+    end
+
+    if mode == "release" then
+        local build_dir = path.join("build", "linux", "x86_64", mode)
+        status = execv("bash", {
+            path.absolute("scripts/package_linux.sh"),
+            path.absolute(build_dir),
+            path.absolute(path.join(build_dir, "grassy")),
+            linux_qt,
+        })
+        if status ~= 0 then
+            raise("AppImage packaging failed")
+        end
+    end
+end
+
 task("linux")
     set_menu({
         usage = "xmake linux",
-        description = "Configure and build the native Linux target",
+        description = "Build Linux; release mode also creates an AppImage",
     })
     on_run(function()
-        local configure = {
-            "f", "-v", "-c", "-p", "linux",
-            "--qt=/usr/lib/qt6",
-            "-a", "x86_64",
-        }
-        local status = os.execv("xmake", configure)
-        if status ~= 0 then
-            raise("Linux configuration failed")
-        end
-
-        status = os.execv("xmake", {"build", "-v", "grassy"})
-        if status ~= 0 then
-            raise("Linux build failed")
-        end
+        build_linux(get_config("mode") or "debug", os.execv)
     end)
 
 task("mingw")
@@ -140,11 +150,11 @@ task("mingw")
         copy_files(path.join(mingw_qt, "plugins"), "**", path.join(dist_dir, "plugins"))
     end)
 
-task("live-reload")
+task("appimage")
     set_menu({
-        usage = "xmake live-reload",
-        description = "Rebuild and restart when project files change",
+        usage = "xmake appimage",
+        description = "Build a self-contained x86_64 AppImage",
     })
     on_run(function()
-        os.exec("xmake watch --run")
+        build_linux("release", os.execv)
     end)
