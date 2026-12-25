@@ -621,6 +621,11 @@ bool ServerRunner::startInstaller(const ServerMetadata &metadata)
                   << metadata.minecraftVersion << QStringLiteral("-loader")
                   << metadata.loaderVersion << QStringLiteral("-downloadMinecraft");
     }
+    else if (type == QStringLiteral("spigot"))
+    {
+        installerFile = QStringLiteral("BuildTools.jar");
+        arguments << installerFile << QStringLiteral("--rev") << metadata.minecraftVersion;
+    }
     else
     {
         appendConsole(
@@ -1403,6 +1408,19 @@ void ServerRunner::processFinished(int exitCode, QProcess::ExitStatus status)
             metadata.argsFile =
                 QStringLiteral("libraries/net/minecraftforge/forge/%1-%2/%3")
                     .arg(metadata.minecraftVersion, metadata.loaderVersion, argumentsFile);
+        }
+        else if (metadata.type.compare(QStringLiteral("spigot"), Qt::CaseInsensitive) == 0)
+        {
+            const QStringList candidates =
+                QDir(m_serverFolder).entryList({QStringLiteral("spigot-*.jar")}, QDir::Files,
+                                               QDir::Name);
+            if (candidates.isEmpty())
+            {
+                appendConsole("Error: BuildTools did not create a Spigot server JAR\n");
+                emit runningChanged();
+                return;
+            }
+            metadata.jar = candidates.constFirst();
         }
         if (!writeServerMetadata(m_serverFolder, metadata))
         {

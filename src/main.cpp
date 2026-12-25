@@ -15,6 +15,7 @@
 #include "models/servermodel.hpp"
 #include "runner/serverrunner.hpp"
 #include "downloader/serverdownloader.hpp"
+#include "downloader/modrinthmanager.hpp"
 #include "core/utils.hpp"
 #include "core/logging.hpp"
 #include "core/args.hpp"
@@ -87,6 +88,7 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty(QStringLiteral("serverModel"), &filteredServerModel);
     qmlRegisterType<ServerRunner>("Grassy", 1, 0, "ServerRunner");
     qmlRegisterType<ServerDownloader>("Grassy", 1, 0, "ServerDownloader");
+    qmlRegisterType<ModrinthManager>("Grassy", 1, 0, "ModrinthManager");
     QObject::connect(&engine, &QQmlApplicationEngine::warnings,
                      [&loadErrors](const QList<QQmlError> &warnings)
                      {

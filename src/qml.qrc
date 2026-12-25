@@ -60,8 +60,11 @@
         <file alias="popups/downloaders/FabricServerPopup.qml" compress="0">../qml/popups/downloaders/FabricServerPopup.qml</file>
         <file alias="popups/downloaders/ForgeServerPopup.qml" compress="0">../qml/popups/downloaders/ForgeServerPopup.qml</file>
         <file alias="popups/downloaders/MinecraftServerPopup.qml" compress="0">../qml/popups/downloaders/MinecraftServerPopup.qml</file>
+        <file alias="popups/downloaders/PaperServerPopup.qml" compress="0">../qml/popups/downloaders/PaperServerPopup.qml</file>
         <file alias="popups/downloaders/qmldir" compress="0">../qml/popups/downloaders/qmldir</file>
+        <file alias="popups/downloaders/SpigotServerPopup.qml" compress="0">../qml/popups/downloaders/SpigotServerPopup.qml</file>
         <file alias="popups/GrassySettingsPopup.qml" compress="0">../qml/popups/GrassySettingsPopup.qml</file>
+        <file alias="popups/ModrinthPopup.qml" compress="0">../qml/popups/ModrinthPopup.qml</file>
         <file alias="popups/qmldir" compress="0">../qml/popups/qmldir</file>
         <file alias="popups/RenameServerPopup.qml" compress="0">../qml/popups/RenameServerPopup.qml</file>
         <file alias="popups/ServerSettingsPopup.qml" compress="0">../qml/popups/ServerSettingsPopup.qml</file>

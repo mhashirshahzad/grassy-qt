@@ -18,14 +18,20 @@ class ServerDownloader : public QObject
     explicit ServerDownloader(QObject *parent = nullptr);
 
     Q_INVOKABLE void refresh();
+    Q_INVOKABLE void refreshPaperVersions();
+    Q_INVOKABLE void refreshSpigotVersions();
     Q_INVOKABLE void refreshLoaders(const QString &minecraftVersion);
     Q_INVOKABLE void refreshForgeVersions(const QString &minecraftVersion);
     Q_INVOKABLE void download(const QString &kind, const QString &minecraftVersion,
                               const QString &loaderVersion = {},
                               const QString &installerVersion = {});
+    Q_INVOKABLE void downloadPaper(const QString &minecraftVersion);
+    Q_INVOKABLE void downloadSpigot(const QString &minecraftVersion);
 
   signals:
     void minecraftVersionsChanged(const QStringList &versions);
+    void paperVersionsChanged(const QStringList &versions);
+    void spigotVersionsChanged(const QStringList &versions);
     void loaderVersionsChanged(const QStringList &versions);
     void forgeVersionsChanged(const QStringList &versions);
     void installerVersionsChanged(const QStringList &versions);

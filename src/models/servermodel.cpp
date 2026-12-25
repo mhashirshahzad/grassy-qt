@@ -164,6 +164,8 @@ void ServerModel::refresh()
             QFile::exists(serverDir.filePath(QStringLiteral("grassy-meta.ini")));
         const bool forgeServer = hasMetadata && metadata.type == QStringLiteral("forge");
         const bool fabricServer = hasMetadata && metadata.type == QStringLiteral("fabric");
+        const bool paperServer = hasMetadata && metadata.type == QStringLiteral("paper");
+        const bool spigotServer = hasMetadata && metadata.type == QStringLiteral("spigot");
         const bool officialServer = QFile::exists(serverDir.filePath(QStringLiteral("server.jar")));
 
         if (!officialServer && !hasMetadata)
@@ -176,15 +178,23 @@ void ServerModel::refresh()
         server.name = folder.fileName();
         server.folder = folder.filePath();
         server.type = forgeServer ? QStringLiteral("Forge")
-            : fabricServer                   ? QStringLiteral("Fabric")
-                                             : QStringLiteral("Minecraft");
+            : fabricServer ? QStringLiteral("Fabric")
+            : paperServer  ? QStringLiteral("Paper")
+            : spigotServer ? QStringLiteral("Spigot")
+                           : QStringLiteral("Minecraft");
         server.installRequired = hasMetadata && !metadata.installed;
-        if (server.type == QStringLiteral("Minecraft"))
-            server.metadata = QStringLiteral("Vanilla Minecraft");
+        if (server.type == QStringLiteral("Minecraft") || server.type == QStringLiteral("Paper") ||
+            server.type == QStringLiteral("Spigot"))
+            server.metadata = server.type == QStringLiteral("Minecraft")
+                                  ? QStringLiteral("Vanilla Minecraft")
+                                  : QStringLiteral("%1 %2").arg(server.type, metadata.minecraftVersion);
         else
-            server.metadata =
-                QStringLiteral("%1 %2 • Loader %3")
-                    .arg(server.type, metadata.minecraftVersion, metadata.loaderVersion);
+            server.metadata = metadata.loaderVersion.isEmpty()
+                                  ? QStringLiteral("%1 %2")
+                                        .arg(server.type, metadata.minecraftVersion)
+                                  : QStringLiteral("%1 %2 • Loader %3")
+                                        .arg(server.type, metadata.minecraftVersion,
+                                             metadata.loaderVersion);
 
         const QString motd = readServerProperty(server.folder, QStringLiteral("motd"));
         server.motd = motd.isEmpty() ? QStringLiteral("A Minecraft Server") : motd;

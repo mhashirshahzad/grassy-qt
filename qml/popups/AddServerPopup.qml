@@ -13,6 +13,8 @@ CustomPopup {
     signal minecraftSelected()
     signal fabricSelected()
     signal forgeSelected()
+    signal paperSelected()
+    signal spigotSelected()
     signal ftbSelected()
 
     function openFresh() {
@@ -79,6 +81,24 @@ CustomPopup {
             onClicked: {
                 root.close();
                 root.forgeSelected();
+            }
+        }
+
+        ThemedButton {
+            Layout.fillWidth: true
+            text: "Paper"
+            onClicked: {
+                root.close();
+                root.paperSelected();
+            }
+        }
+
+        ThemedButton {
+            Layout.fillWidth: true
+            text: "Spigot"
+            onClicked: {
+                root.close();
+                root.spigotSelected();
             }
         }
 

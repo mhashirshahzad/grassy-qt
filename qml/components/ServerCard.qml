@@ -19,6 +19,7 @@ Rectangle {
     signal editClicked()
     signal settingsClicked()
     signal folderClicked()
+    signal contentClicked()
     signal deleteClicked()
 
     implicitHeight: content.implicitHeight + 24
@@ -74,6 +75,13 @@ Rectangle {
                 ToolTip.text: "Open Server Folder"
                 ToolTip.visible: hovered
                 onClicked: card.folderClicked()
+            }
+
+            IconButton {
+                iconSource: "qrc:/icons/plus.svg"
+                ToolTip.text: "Mods and Plugins"
+                ToolTip.visible: hovered
+                onClicked: card.contentClicked()
             }
 
             IconButton {

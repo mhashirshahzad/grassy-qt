@@ -161,6 +161,10 @@ ApplicationWindow {
             onEditClicked: root.openRenameDialog(folder, name)
             onSettingsClicked: root.openSettingsDialog(folder)
             onDeleteClicked: root.openDeleteDialog(folder, name)
+            onContentClicked: {
+                modrinthPopup.serverFolder = folder;
+                modrinthPopup.open();
+            }
         }
 
     }
@@ -280,6 +284,22 @@ ApplicationWindow {
         anchors.centerIn: parent
     }
 
+    PaperServerPopup {
+        id: paperServerPopup
+
+        parent: Overlay.overlay
+        modelObject: root.modelObject
+        anchors.centerIn: parent
+    }
+
+    SpigotServerPopup {
+        id: spigotServerPopup
+
+        parent: Overlay.overlay
+        modelObject: root.modelObject
+        anchors.centerIn: parent
+    }
+
     RenameServerPopup {
         id: renameServerPopup
 
@@ -301,6 +321,13 @@ ApplicationWindow {
         modelObject: root.modelObject
     }
 
+    ModrinthPopup {
+        id: modrinthPopup
+
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+    }
+
     Connections {
         function onMinecraftSelected() {
             minecraftServerPopup.openFresh();
@@ -312,6 +339,14 @@ ApplicationWindow {
 
         function onForgeSelected() {
             forgeServerPopup.openFresh();
+        }
+
+        function onPaperSelected() {
+            paperServerPopup.openFresh();
+        }
+
+        function onSpigotSelected() {
+            spigotServerPopup.openFresh();
         }
 
         target: addServerPopup
@@ -339,6 +374,22 @@ ApplicationWindow {
         }
 
         target: forgeServerPopup
+    }
+
+    Connections {
+        function onInstallationCompleted() {
+            addServerPopup.closeAfterInstall();
+        }
+
+        target: paperServerPopup
+    }
+
+    Connections {
+        function onInstallationCompleted() {
+            addServerPopup.closeAfterInstall();
+        }
+
+        target: spigotServerPopup
     }
 
     Connections {

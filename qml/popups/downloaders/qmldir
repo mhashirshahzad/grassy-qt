@@ -3,3 +3,5 @@ module Grassy.Popups.Downloaders
 FabricServerPopup 1.0 FabricServerPopup.qml
 ForgeServerPopup 1.0 ForgeServerPopup.qml
 MinecraftServerPopup 1.0 MinecraftServerPopup.qml
+PaperServerPopup 1.0 PaperServerPopup.qml
+SpigotServerPopup 1.0 SpigotServerPopup.qml

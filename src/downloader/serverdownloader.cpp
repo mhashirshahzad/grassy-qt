@@ -61,18 +61,66 @@ void ServerDownloader::refresh()
         QUrl(QStringLiteral("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")),
         [this](const QJsonDocument &document)
         {
-                  QStringList versions;
-                  for (const QJsonValue &value : document.object()[QStringLiteral("versions")].toArray())
-                  {
-                      const QJsonObject version = value.toObject();
-                      if (version[QStringLiteral("type")].toString() == QStringLiteral("release"))
-                          versions.append(version[QStringLiteral("id")].toString());
-                  }
-                  m_minecraftVersions = versions;
-                  emit minecraftVersionsChanged(versions);
-              });
+            QStringList versions;
+            for (const QJsonValue &value :
+                 document.object()[QStringLiteral("versions")].toArray())
+            {
+                const QJsonObject version = value.toObject();
+                if (version[QStringLiteral("type")].toString() == QStringLiteral("release"))
+                    versions.append(version[QStringLiteral("id")].toString());
+            }
+            m_minecraftVersions = versions;
+            emit minecraftVersionsChanged(versions);
+        });
 
     fetchInstallerVersions();
+}
+
+void ServerDownloader::refreshPaperVersions()
+{
+    QNetworkRequest request(QUrl(QStringLiteral("https://fill.papermc.io/v3/projects/paper/versions")));
+    request.setHeader(QNetworkRequest::UserAgentHeader,
+                      QStringLiteral("Grassy/0.1.0 (https://github.com/mhashirshahzad/grassy-qt)"));
+    QNetworkReply *reply = m_network.get(request);
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply]
+            {
+                if (reply->error() != QNetworkReply::NoError)
+                {
+                    reportError(reply);
+                    return;
+                }
+                const QJsonDocument document = QJsonDocument::fromJson(reply->readAll());
+                reply->deleteLater();
+                QStringList versions;
+                for (const QJsonValue &entry :
+                     document.object().value(QStringLiteral("versions")).toArray())
+                {
+                    const QJsonObject version = entry.toObject().value(QStringLiteral("version")).toObject();
+                    if (version.value(QStringLiteral("support")).toObject()
+                            .value(QStringLiteral("status")).toString() == QStringLiteral("SUPPORTED"))
+                        versions.append(version.value(QStringLiteral("id")).toString());
+                }
+                emit paperVersionsChanged(versions);
+            });
+}
+
+void ServerDownloader::refreshSpigotVersions()
+{
+    fetchJson(
+        QUrl(QStringLiteral("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")),
+        [this](const QJsonDocument &document)
+        {
+            QStringList versions;
+            for (const QJsonValue &value :
+                 document.object().value(QStringLiteral("versions")).toArray())
+            {
+                const QJsonObject version = value.toObject();
+                if (version.value(QStringLiteral("type")).toString() == QStringLiteral("release"))
+                    versions.append(version.value(QStringLiteral("id")).toString());
+            }
+            emit spigotVersionsChanged(versions);
+        });
 }
 
 void ServerDownloader::refreshLoaders(const QString &minecraftVersion)
@@ -254,6 +302,133 @@ void ServerDownloader::download(const QString &kind, const QString &minecraftVer
     emit failed(kind == QStringLiteral("Forge")
                     ? QStringLiteral("Select a Forge version.")
                     : QStringLiteral("Select a Fabric loader version."));
+}
+
+void ServerDownloader::downloadPaper(const QString &minecraftVersion)
+{
+    if (minecraftVersion.isEmpty())
+    {
+        emit failed(QStringLiteral("Select a Minecraft version."));
+        return;
+    }
+
+    const QUrl latestUrl(QStringLiteral("https://fill.papermc.io/v3/projects/paper/versions/%1/builds/latest")
+                             .arg(minecraftVersion));
+    QNetworkRequest request(latestUrl);
+    request.setHeader(QNetworkRequest::UserAgentHeader,
+                      QStringLiteral("Grassy/0.1.0 (https://github.com/mhashirshahzad/grassy-qt)"));
+    QNetworkReply *reply = m_network.get(request);
+    connect(reply, &QNetworkReply::downloadProgress, this,
+            [this](qint64 received, qint64 total)
+            { emit progressChanged(total > 0 ? static_cast<double>(received) / total : 0); });
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, minecraftVersion]
+            {
+                if (reply->error() != QNetworkReply::NoError)
+                {
+                    reportError(reply);
+                    return;
+                }
+
+                const QJsonDocument document = QJsonDocument::fromJson(reply->readAll());
+                reply->deleteLater();
+                const QUrl jarUrl(document.object()
+                                      .value(QStringLiteral("downloads"))
+                                      .toObject()
+                                      .value(QStringLiteral("server:default"))
+                                      .toObject()
+                                      .value(QStringLiteral("url"))
+                                      .toString());
+                if (!jarUrl.isValid())
+                {
+                    emit failed(QStringLiteral("Paper did not provide a server JAR for this version."));
+                    return;
+                }
+
+                const QString folderName = QStringLiteral("paper_%1").arg(minecraftVersion);
+                const QString folder = QDir(getServersDir()).filePath(folderName);
+                ServerMetadata metadata;
+                metadata.type = QStringLiteral("paper");
+                metadata.minecraftVersion = minecraftVersion;
+                metadata.jar = QStringLiteral("server.jar");
+                metadata.installed = true;
+                if (!QDir().mkpath(folder) || !writeServerMetadata(folder, metadata))
+                {
+                    emit failed(QStringLiteral("Could not prepare the Paper server folder."));
+                    return;
+                }
+
+                QNetworkReply *jarReply = m_network.get(QNetworkRequest(jarUrl));
+                connect(jarReply, &QNetworkReply::downloadProgress, this,
+                        [this](qint64 received, qint64 total)
+                        { emit progressChanged(total > 0 ? static_cast<double>(received) / total : 0); });
+                connect(jarReply, &QNetworkReply::finished, this,
+                        [this, jarReply, folder, folderName]
+                        {
+                            if (jarReply->error() != QNetworkReply::NoError)
+                            {
+                                reportError(jarReply);
+                                return;
+                            }
+                            QFile jar(QDir(folder).filePath(QStringLiteral("server.jar")));
+                            const QByteArray data = jarReply->readAll();
+                            jarReply->deleteLater();
+                            if (!jar.open(QIODevice::WriteOnly) || jar.write(data) != data.size())
+                            {
+                                emit failed(QStringLiteral("Could not write the Paper server JAR."));
+                                return;
+                            }
+                            emit progressChanged(1);
+                            emit completed(folderName);
+                        });
+            });
+}
+
+void ServerDownloader::downloadSpigot(const QString &minecraftVersion)
+{
+    if (minecraftVersion.isEmpty())
+    {
+        emit failed(QStringLiteral("Select a Minecraft version."));
+        return;
+    }
+
+    const QString folderName = QStringLiteral("spigot_%1").arg(minecraftVersion);
+    const QString folder = QDir(getServersDir()).filePath(folderName);
+    ServerMetadata metadata;
+    metadata.type = QStringLiteral("spigot");
+    metadata.minecraftVersion = minecraftVersion;
+    metadata.jar = QStringLiteral("spigot-%1.jar").arg(minecraftVersion);
+    metadata.installed = false;
+    if (!QDir().mkpath(folder) || !writeServerMetadata(folder, metadata))
+    {
+        emit failed(QStringLiteral("Could not prepare the Spigot server folder."));
+        return;
+    }
+
+    const QUrl buildToolsUrl(QStringLiteral("https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar"));
+    QNetworkReply *reply = m_network.get(QNetworkRequest(buildToolsUrl));
+    connect(reply, &QNetworkReply::downloadProgress, this,
+            [this](qint64 received, qint64 total)
+            { emit progressChanged(total > 0 ? static_cast<double>(received) / total : 0); });
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, folder, folderName]
+            {
+                if (reply->error() != QNetworkReply::NoError)
+                {
+                    reportError(reply);
+                    return;
+                }
+                QFile buildTools(QDir(folder).filePath(QStringLiteral("BuildTools.jar")));
+                const QByteArray data = reply->readAll();
+                reply->deleteLater();
+                if (!buildTools.open(QIODevice::WriteOnly) || buildTools.write(data) != data.size())
+                {
+                    emit failed(QStringLiteral("Could not write BuildTools.jar."));
+                    return;
+                }
+                emit progressChanged(1);
+                emit completed(folderName);
+            });
 }
 
 void ServerDownloader::downloadForgeInstaller(const QUrl &url, const QString &folderName)
